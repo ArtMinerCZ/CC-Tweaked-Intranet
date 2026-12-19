@@ -27,6 +27,7 @@ rednet.host("intranet", hostname)
 rednet.host("intranet_admin", hostname)
 local PAGE_DIR = "pages"
 local ADDON_DIR = "addons"
+if not fs.exists("images") then fs.makeDir("images") end
 
 local addons = {}
 local addon_inputs = {}
@@ -222,6 +223,29 @@ print("Intranet server active. Pages loaded:", #index)
 print(hostname)
 
 
+-- Optional fourth payload field. Only publish simple filenames in images/.
+local function page_payload(source, page_colors)
+    local assets, seen, remaining = {}, {}, 65536
+    for attrs in source:gmatch("<%s*img%s+([^>]-)/%s*>") do
+        local name = attrs:match('%f[%a]src%s*=%s*"([^"]+)"')
+        if name and name:match("^[%w_%-][%w_.%-]*%.bimg$") and not seen[name] then
+            seen[name] = true
+            local path = fs.combine("images", name)
+            if fs.exists(path) and not fs.isDir(path) and fs.getSize(path) <= remaining then
+                local file = fs.open(path, "rb")
+                if file then
+                    local data = file.readAll() or ""
+                    file.close()
+                    assets[name] = data
+                    remaining = remaining - #data
+                end
+            end
+        end
+    end
+    if next(assets) then return {"page", source, page_colors or {}, assets} end
+    return {"page", source, page_colors}
+end
+
 -- processes page requests and send payloads
 local function page_request(id ,request)
 
@@ -239,14 +263,7 @@ local function page_request(id ,request)
         print(("Sent index to %d"):format(id))
 
     elseif pages[request] then
-        --assembles page payload
-        local payload_type = "page"
-        local payload = {
-        payload_type,
-        pages[request], 
-        colors[request]}
-        
-    
+        local payload = page_payload(pages[request], colors[request])
         -- send payload, page + colors, logs it
         rednet.send(id, payload, "intranet")
         print(("Sent page '%s' text to %d"):format(request, id))
@@ -361,7 +378,7 @@ local function process_message(id, message)
 	if addon and addon.receive_input then
 	    addon_output = addon.receive_input(id, input_id, input_value)
 	    if type(addon_output) == "string" then
-		rednet.send(id, {"page", addon_output}, "intranet")
+		rednet.send(id, page_payload(addon_output), "intranet")
 	    end
 
 		
@@ -381,7 +398,7 @@ local function process_message(id, message)
 	if addon and addon.receive_input then
 	    addon_output = addon.receive_input(id, input_id, input_value)
 	    if type(addon_output) == "string" then
-		rednet.send(id, {"page", addon_output}, "intranet")
+		rednet.send(id, page_payload(addon_output), "intranet")
 	    end
 
 		
