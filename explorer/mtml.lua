@@ -6,11 +6,15 @@ local array  = require "array"
 ---Parses the given html into a table that can be rendered using `render_page`
 ---@param mtml string
 ---@return table? page, string? error
-function mod.page_from_mtml(mtml)
+local layout
+function mod.page_from_mtml(mtml, images)
   if type(mtml) ~= "string" then return nil, "String expected got " .. type(mtml) .. " instead" end
   local tokens, err = lex(mtml)
   if err then return nil, err end
-  return parse(tokens)
+  local page, parse_error = parse(tokens)
+  if not page then return nil, parse_error end
+  layout(page, type(images) == "table" and images or {})
+  return page
 end
 
 
@@ -379,7 +383,7 @@ function parse(tokens)
   local last_element = page.content:last()
 
   if type(last_element) == "table" then
-    if not last_element.hr then
+    if not last_element.hr and not last_element.image then
       page.content:pop()
     end
   end
@@ -393,7 +397,9 @@ function command_from_self_closing_tag(tag, page)
   local name = tag.name
   local command = {}
 
-  if name == "hr" then
+  if name == "img" then
+    command.image = tag.attributes
+  elseif name == "hr" then
     command.hr = tag.attributes.line or "-"
 
   else
@@ -511,7 +517,7 @@ function append_command(page_content, command, previous_command)
 
   if command_is_empty then return end
 
-  if type(last_element) == "table" then
+  if type(last_element) == "table" and not last_element.image and not last_element.hr then
     for k, v in pairs(trimmed_command) do
       last_element[k] = v
     end
@@ -551,202 +557,134 @@ end
 
 
 
----Updates content on the page and wraps words to make text fit on the given terminal
----@param terminal term
----@param page table
----@param data table
----@return table page
-function mod.update_page(terminal, page, data)
-  local updated_page = {}
-
-  for index, value in ipairs(page) do
-
+-- Decode once per distinct file per page. The terminal palette belongs to
+-- the whole browser, so only use the first frame's existing colour indices.
+local function decode(raw)
+  if type(raw) ~= "string" or #raw > 65536 then return end
+  local ok, data = pcall(textutils.unserialize, raw)
+  if not ok or type(data) ~= "table" then return end
+  local frame = data[1]
+  if type(frame) ~= "table" or #frame == 0 or #frame > 1024 then return end
+  local width
+  for i = 1, #frame do
+    local row = frame[i]
+    if type(row) ~= "table" then return end
+    for j = 1, 3 do
+      if type(row[j]) ~= "string" then return end
+      width = width or #row[j]
+      if width == 0 or width > 512 or #row[j] ~= width then return end
+      if j > 1 then
+        if row[j]:find("[^%x]") then return end
+        row[j] = row[j]:lower()
+      end
+    end
   end
+  return { rows = frame, width = width }
 end
 
-function wrap_line(line, screen_width)
-
+-- Record physical rows once. Both the terminal and hit testing use these spans.
+layout = function(page, images)
+  local rows, cache, style = {{}}, {}, {}
+  local used, widest, afterImage, cells = 0, 1, false, 0
+  local function newline()
+    rows[#rows + 1] = {}
+    used, afterImage = 0, false
+  end
+  local function span(text, line)
+    if afterImage then newline() end
+    local row = rows[#rows]
+    row[#row + 1] = {
+      x = used + 1, text = text, line = line,
+      fg = style.text_color, bg = style.bg_color,
+      button = style.button, link = style.link, textbox = style.textbox,
+    }
+    used = used + #text
+    widest = math.max(widest, used)
+  end
+  for _, item in ipairs(page.content) do
+    if item == "\n" then
+      newline()
+    elseif type(item) == "string" then
+      span(item)
+    elseif item.image then
+      if used > 0 then newline() end
+      local attr = item.image
+      local key = attr.src or ""
+      if cache[key] == nil then cache[key] = decode(images[key]) or false end
+      local img = cache[key]
+      if img and cells + img.width * #img.rows <= 131072 then
+        cells = cells + img.width * #img.rows
+        for i, triplet in ipairs(img.rows) do
+          if i > 1 then newline() end
+          rows[#rows].image, rows[#rows].align = triplet, attr.align
+        end
+        used = img.width
+        widest = math.max(widest, used)
+      else
+        span(attr.alt or "[Image unavailable]")
+      end
+      afterImage = true
+    elseif item.hr then
+      span("", item.hr ~= "" and item.hr or "-")
+    else
+      for k, v in pairs(item) do style[k] = v end
+    end
+    local row = rows[#rows]
+    row.bg = style.bg_color
+  end
+  page.rows, page.width, page.line_count = rows, widest, #rows
 end
 
+function mod.get_page_size(page)
+  return page.width, page.line_count
+end
 
-
----Renders the page to the given terminal with the set scroll amount
----@diagnostic disable-next-line: undefined-doc-name
----@param terminal term
----@param page table
----@param scroll integer
----@return table buttons
 function mod.render_page(terminal, page, scroll)
-  local ctx = {
-    term = terminal,
-    nowrap = false,
-    buttons = array {},
-  }
-
-  ctx.width, ctx.heigth = terminal.getSize()
-
-  if scroll < 1 then scroll = 1 end
-  if scroll > page.line_count then scroll = page.line_count end
-
-  local start_idx = page.newlines[scroll]
-  local end_idx = page.newlines[(scroll + ctx.heigth)] or page.content.len
-  local is_first_iteration = true
-
+  local width, height = terminal.getSize()
+  local buttons = array {}
+  local first = math.max(1, math.min(scroll or 1, page.line_count))
   terminal.setBackgroundColor(colors.black)
   terminal.setTextColor(colors.white)
-  terminal.setCursorPos(1, 1)
   terminal.clear()
-
-  while start_idx <= end_idx do
-    local element = page.content[start_idx]
-
-    if type(element) == "table" then
-      for name, value in pairs(element) do
-        RENDER_FUNCTIONS[name](ctx, value)
-      end
+  for y = 1, math.min(height, page.line_count - first + 1) do
+    local row = page.rows[first + y - 1]
+    if row.bg and row.bg ~= "black" then
+      terminal.setBackgroundColor(colors[row.bg] or colors.white)
+      terminal.setCursorPos(1, y)
+      terminal.clearLine()
+    end
+    if row.image then
+      local r = row.image
+      local gap = math.max(0, width - #r[1])
+      local x = row.align == "center" and math.floor(gap / 2)
+          or row.align == "right" and gap or 0
+      terminal.setCursorPos(x + 1, y)
+      terminal.blit(r[1]:sub(1,width), r[2]:sub(1,width), r[3]:sub(1,width))
     else
-      render_text(ctx, element)
-    end
-
-    start_idx = start_idx + 1
-    is_first_iteration = false
-  end
-
-  ctx.buttons.screen_width = ctx.width
-
-  return ctx.buttons
-end
-
-
-
-RENDER_FUNCTIONS = {
-  text_color = function(ctx, color)
-    ctx.term.setTextColor(colors[color] or colors.black)
-  end,
-
-  bg_color = function(ctx, color)
-    ctx.term.setBackgroundColor(colors[color] or colors.white)
-  end,
-
-  nowrap = function(ctx, is_enabled)
-    ctx.nowrap = is_enabled
-  end,
-
-  link = function(ctx, src)
-    add_button_pos(ctx, "link", src)
-  end,
-
-  button = function(ctx, id)
-    add_button_pos(ctx, "button", id)
-  end,
-
-  textbox = function(ctx, id)
-    add_button_pos(ctx, "textbox", id)
-  end,
-
-  hr = function(ctx, line)
-    fill_line_end_with(ctx, line)
-  end,
-}
-
-function get_cursor_idx(terminal)
-  local x, y = terminal.getCursorPos()
-  local width, _ = terminal.getSize()
-
-  return (y - 1) * width + x
-end
-
-function render_text(ctx, text)
-  if text == "\n" then
-    fill_line_end_with(ctx, " ")
-    local _, y = ctx.term.getCursorPos()
-    ctx.term.setCursorPos(1, y + 1)
-    return
-  end
-
-  -- TODO Add word wrapping
-  ctx.term.write(text)
-end
-
-function fill_line_end_with(ctx, line)
-  local idx, _ = ctx.term.getCursorPos()
-  local len = #line
-
-  while idx <= ctx.width do
-    ctx.term.write(line)
-    idx = idx + len
-  end
-end
-
-function add_button_pos(ctx, name, value)
-  local last_button = ctx.buttons:last() or {}
-  local pos = get_cursor_idx(ctx.term)
-
-  value = value or nil
-
-  if last_button.pos == pos then
-    last_button[name] = value
-    return
-  end
-
-  local new_button = shallow_copy_table(last_button)
-  new_button[name] = value
-  new_button.pos = pos
-
-  ctx.buttons:push(new_button)
-end
-
-
-
----Returns the button at a specific location on the screen
----@param buttons table
----@param click_x integer
----@param click_y integer
----@return table? button
-function mod.get_button_at(buttons, click_x, click_y)
-  local idx =  (click_y - 1) * buttons.screen_width + click_x
-  local found_button = {}
-
-  for _, button in ipairs(buttons) do
-    if idx >= button.pos then
-      found_button = shallow_copy_table(button)
-    end
-  end
-
-  found_button.pos = nil
-
-  for _, _ in pairs(found_button) do
-    return found_button
-  end
-end
-
----returns parsed page's width and height
----@param page table
----@return integer width
----@return integer height
-function mod.get_page_size(page)
-    local max_width = 0
-    local current_width = 0
-
-    for i = 1, page.content.len do
-        local element = page.content[i]
-
-        if element == "\n" then
-            max_width = math.max(max_width, current_width)
-            current_width = 0
-
-        elseif type(element) == "string" then
-            current_width = current_width + #element
+      for _, part in ipairs(row) do
+        local room = width - part.x + 1
+        if room > 0 then
+          local text = part.line and part.line:rep(math.ceil(room / #part.line)) or part.text
+          text = text:sub(1, room)
+          terminal.setTextColor(colors[part.fg] or colors.white)
+          terminal.setBackgroundColor(colors[part.bg] or colors.black)
+          terminal.setCursorPos(part.x, y)
+          terminal.write(text)
+          if part.button or part.link or part.textbox then
+            buttons:push({y = y, left = part.x, right = part.x + #text - 1,
+              button = part.button or nil, link = part.link or nil, textbox = part.textbox or nil})
+          end
         end
+      end
     end
+  end
+  return buttons
+end
 
-    
-    max_width = math.max(max_width, current_width)
-
-    local width = math.max(1, max_width)
-    local height = math.max(1, page.line_count or 1)
-
-    return width, height
+function mod.get_button_at(buttons, x, y)
+  for _, hit in ipairs(buttons) do
+    if hit.y == y and x >= hit.left and x <= hit.right then return hit end
+  end
 end
 
 return mod
