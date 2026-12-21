@@ -1,23 +1,7 @@
 local mod = {}
+local array = require "array"
 
--- local pprint = require "pprint"
-local array  = require "array"
-
----Parses the given html into a table that can be rendered using `render_page`
----@param mtml string
----@return table? page, string? error
-local layout
-function mod.page_from_mtml(mtml, images)
-  if type(mtml) ~= "string" then return nil, "String expected got " .. type(mtml) .. " instead" end
-  local tokens, err = lex(mtml)
-  if err then return nil, err end
-  local page, parse_error = parse(tokens)
-  if not page then return nil, parse_error end
-  layout(page, type(images) == "table" and images or {})
-  return page
-end
-
-
+local lex, skip_comment, tokenize_tag, tokenize_tag_attributes, next_attribute_value, tokenize_chunk, skip_whitespace, next_word
 
 function lex(mtml)
   local lexer_state = {
@@ -31,7 +15,7 @@ function lex(mtml)
 
   function lexer_state.next()
     lexer_state.idx = lexer_state.idx + 1
-    return lexer_state.idx < lexer_state.len
+    return lexer_state.idx <= lexer_state.len
   end
 
   function lexer_state.current_char()
@@ -46,7 +30,8 @@ function lex(mtml)
   while lexer_state.idx <= lexer_state.len do
     if lexer_state.current_char() == "<" then
       if lexer_state.mtml:sub(lexer_state.idx + 1, lexer_state.idx + 1) == "!" then
-        skip_comment(lexer_state)
+        local err = skip_comment(lexer_state)
+        if err then return nil, err end
         goto continue
       end
 
@@ -74,10 +59,17 @@ function lex(mtml)
 end
 
 function skip_comment(lexer_state)
-  while lexer_state.current_char() ~= ">" do
+  local s, i = lexer_state.mtml, lexer_state.idx
+  local suffix = s:sub(i,i+3) == "<!--" and "-->" or ">"
+  local _, last = s:find(suffix, i+2, true)
+  if not last then return lexer_state.error "Unclosed comment" end
+  while lexer_state.idx <= last do
+    if lexer_state.current_char() == "\n" then
+      lexer_state.line_number = lexer_state.line_number + 1
+      lexer_state.previous_newline = lexer_state.idx
+    end
     lexer_state.next()
   end
-  lexer_state.next()
 end
 
 function tokenize_tag(lexer_state)
@@ -111,7 +103,7 @@ function tokenize_tag(lexer_state)
   if err then return err end
 
   if tag.closing then
-    if #tag.attributes > 0 then
+    if next(tag.attributes) then
       return lexer_state.error "Closing tags cannot have attributes"
     end
     tag.attributes = nil
@@ -147,7 +139,7 @@ function tokenize_tag_attributes(lexer_state, tag)
   end
 
   while true do
-    if not current_char then
+    if current_char == "" then
       return lexer_state.error "Unclosed tag"
     end
 
@@ -185,15 +177,13 @@ function tokenize_tag_attributes(lexer_state, tag)
       return
     end
 
-    if current_char ~= "," then
-      return lexer_state.error "Expected comma between attributes"
+    if current_char == "," then
+      lexer_state.next()
+      skip_whitespace(lexer_state)
+      current_char = lexer_state.current_char()
+    elseif not current_char:find("%l") then
+      return lexer_state.error "Expected another attribute or tag end"
     end
-
-    lexer_state.next()
-
-    skip_whitespace(lexer_state)
-
-    current_char = lexer_state.current_char()
   end
 end
 
@@ -271,294 +261,210 @@ end
 
 
 
-function parse(tokens)
-  local page = {
-    content = array {},
-    title = "Untitled",
-    newlines = { 1 },
-  }
+-- Convert the compact table body to internal rows/cells. Only bare pipes and
+-- newlines at the table's own level are delimiters. Inline tags (including
+-- their attribute values) remain intact, so colours and hit targets cannot
+-- leak into neighbouring cells.
+local function trim_edges(children)
+  while type(children[1]) == "string" do
+    local text=children[1]:gsub("^%s+","")
+    if text~="" then children[1]=text;break end
+    table.remove(children,1)
+  end
+  while type(children[#children]) == "string" do
+    local i=#children
+    local text=children[i]:gsub("%s+$","")
+    if text~="" then children[i]=text;break end
+    children[i]=nil
+  end
+end
 
-  local tag_name_stack = {}
-
-  local tag_stacks = {
-    text_color = array { "white" },
-    bg_color   = array { "black" },
-    link       = array {},
-    button     = array {},
-    textbox    = array {},
-    nowrap     = 0,
-  }
-
-  local previous_command = {
-    text_color = "white",
-    bg_color = "black",
-    link = false,
-    button = false,
-    textbox = false,
-    nowrap = false,
-  }
-
-  page.content:push(shallow_copy_table(previous_command))
-
-  for _, token in ipairs(tokens) do
-    -- Add newline
-    if token == "\n" then
-      page.content:push("\n")
-      table.insert(page.newlines, page.content.len + 1)
-      goto continue
+local function compact_table(node)
+  local rows, row, cell = {}, {}, {}
+  local function text(str)
+    if str=="" then return end
+    if type(cell[#cell])=="string" then cell[#cell]=cell[#cell]..str
+    else cell[#cell+1]=str end
+  end
+  local function end_cell()
+    trim_edges(cell)
+    row[#row+1]={name="cell",children=cell,attrs={}}
+    cell={}
+  end
+  local function end_row()
+    end_cell()
+    -- Ignore blank source lines, but preserve explicit empty cells (A||B).
+    if #row>1 or #row[1].children>0 then
+      rows[#rows+1]={name="row",children=row,attrs={}}
     end
-
-    local token_value = token.value
-
-    -- Add text block
-    if type(token_value) ~= "table" then
-      append_string(page.content, token_value)
-      goto continue
-    end
-
-    local tag = token_value
-    local command
-    local prefix_text = ""
-
-    -- Parse tag
-    if tag.self_closing then
-      local command, err = command_from_self_closing_tag(tag, page)
-      if err then return nil, err end
-
-      page.content:push(command)
-
-      goto continue
-
-    elseif tag.closing then
-      local opened_tag = table.remove(tag_name_stack)
-
-      if not opened_tag then
-        return nil, parser_error(token, "Missing opening tag")
-      end
-
-      if opened_tag.name ~= tag.name then
-        return nil, parser_error(token, "Missing opening tag")
-      end
-
-      local err = close_tag(tag_stacks, tag)
-      if err then return nil, err end
-
-      command = generate_command(tag_stacks)
-
+    row={}
+  end
+  for _, part in ipairs(node.children) do
+    if type(part)=="table" then
+      cell[#cell+1]=part
+    elseif part=="\n" then
+      end_row()
     else
-      table.insert(tag_name_stack, {
-        name = tag.name,
-        line = token.line,
-        column = token.column,
-      })
-
-      local err
-      prefix_text, err = open_tag(tag_stacks, tag, page.content)
-      if err then return nil, err end
-
-      command = generate_command(tag_stacks)
-    end
-
-    append_command(page.content, command, previous_command)
-    append_string(page.content, prefix_text)
-
-    ::continue::
-  end
-
-  -- Check for unclosed tag
-  local leftover_tag = table.remove(tag_name_stack)
-
-  if leftover_tag then
-    local err_msg = "[" .. leftover_tag.line .. ":" .. leftover_tag.column .. "] Unclosed tag"
-    return nil, err_msg
-  end
-
-  -- Remove trailing newlines
-  while page.content:last() == "\n" do
-    page.content:pop()
-    table.remove(page.newlines)
-  end
-
-  -- Remove trailing commands
-  local last_element = page.content:last()
-
-  if type(last_element) == "table" then
-    if not last_element.hr and not last_element.image then
-      page.content:pop()
+      local start,i=1,1
+      while i<=#part do
+        local c=part:sub(i,i)
+        if c=="\\" and part:sub(i+1,i+1)=="|" then
+          text(part:sub(start,i-1));text("|")
+          i=i+2;start=i
+        elseif c=="|" then
+          text(part:sub(start,i-1));end_cell()
+          i=i+1;start=i
+        else
+          i=i+1
+        end
+      end
+      text(part:sub(start))
     end
   end
-
-  page.line_count = #page.newlines
-
-  return page
+  end_row()
+  node.children=rows
 end
 
-function command_from_self_closing_tag(tag, page)
-  local name = tag.name
-  local command = {}
-
-  if name == "img" then
-    command.image = tag.attributes
-  elseif name == "hr" then
-    command.hr = tag.attributes.line or "-"
-
-  else
-    return nil, "Unknown self-closing tag: " .. name
+-- Parse MTML into a tree: paragraph and table are the only block tags.
+-- The old explicit tr/td/th syntax is deliberately no longer accepted.
+local function parse_tree(tokens)
+  local root = {name = "page", children = {}}
+  local stack = {root}
+  local inline = {color=true, link=true, button=true, textbox=true, nowrap=true}
+  local blocks = {p=true, table=true}
+  local void = {img=true, hr=true, br=true}
+  local function at(token, message)
+    return nil, "[" .. token.line .. ":" .. token.column .. "] " .. message
   end
-
-  return command, nil
-end
-
-function open_tag(tag_stacks, token_value, page_content)
-  local name = token_value.name
-
-  if name == "color" then
-    local text_color = tag_stacks.text_color:last()
-    local bg_color = tag_stacks.bg_color:last()
-
-    if token_value.attributes.text then
-      text_color = token_value.attributes.text
+  for _, token in ipairs(tokens) do
+    local parent = stack[#stack]
+    local value = token == "\n" and "\n" or token.value
+    if type(value) ~= "table" then
+      parent.children[#parent.children + 1] = value
+    elseif value.closing then
+      if #stack == 1 or parent.name ~= value.name then return at(token, "Missing opening tag: " .. value.name) end
+      if parent.name=="table" then compact_table(parent)
+      elseif parent.name=="p" then trim_edges(parent.children) end
+      stack[#stack] = nil
+    else
+      local name = value.name
+      if not inline[name] and not blocks[name] and not void[name] then return at(token, "Unknown tag: " .. name) end
+      if value.self_closing ~= (void[name] == true) then
+        return at(token, void[name] and ("Use <" .. name .. "/>") or ("Tag requires a closing tag: " .. name))
+      end
+      if name == "table" then
+        for _, ancestor in ipairs(stack) do
+          if ancestor.name == "table" or ancestor.name == "p" then return at(token, "Tables cannot be nested inside tables or paragraphs") end
+        end
+      elseif name == "p" then
+        for _, ancestor in ipairs(stack) do
+          if ancestor.name == "p" then return at(token, "Paragraphs cannot be nested") end
+        end
+      end
+      local node = {name=name, attrs=value.attributes or {}, children={}, line=token.line, column=token.column}
+      parent.children[#parent.children + 1] = node
+      if not value.self_closing then
+        if #stack >= 64 then return at(token, "Tags are nested too deeply") end
+        stack[#stack+1] = node
+      end
     end
-
-    if token_value.attributes.bg then
-      bg_color = token_value.attributes.bg
-    end
-
-    tag_stacks.text_color:push(text_color)
-    tag_stacks.bg_color:push(bg_color)
-
-    return ""
-
-  elseif name == "link" then
-    tag_stacks.link:push(token_value.attributes.src)
-    tag_stacks.text_color:push("blue")
-
-    return string.char(187)
-
-  elseif name == "button" then
-    tag_stacks.button:push(token_value.attributes.id)
-    tag_stacks.text_color:push("yellow")
-
-    return string.char(30)
-
-  elseif name == "textbox" then
-    tag_stacks.textbox:push(token_value.attributes.id)
-    tag_stacks.text_color:push("green")
-
-    return "<["
-
-  elseif name == "nowrap" then
-    tag_stacks.nowrap = tag_stacks.nowrap + 1
-
-    return ""
-
-  else
-    return nil, "Unknown tag: " .. name
   end
+  if #stack > 1 then return at(stack[#stack], "Unclosed tag: " .. stack[#stack].name) end
+  return root
 end
 
-function close_tag(tag_stacks, token_value)
-  local name = token_value.name
-
-  if name == "color" then
-    tag_stacks.text_color:pop()
-    tag_stacks.bg_color:pop()
-
-  elseif name == "link" then
-    tag_stacks.link:pop()
-    tag_stacks.text_color:pop()
-
-  elseif name == "button" then
-    tag_stacks.button:pop()
-    tag_stacks.text_color:pop()
-
-  elseif name == "textbox" then
-    tag_stacks.textbox:pop()
-    tag_stacks.text_color:pop()
-
-  elseif name == "nowrap" then
-    tag_stacks.nowrap = tag_stacks.nowrap - 1
-
-  else
-    return "Unknown closing tag: " .. name
-  end
-end
-
-function append_string(page_content, string)
-  if string == "" then return end
-
-  if
-    type(page_content:last()) == "string" and
-    page_content:last() ~= "\n"
-  then
-    page_content[page_content.len] = page_content:last() .. string
-    return
-  end
-
-  page_content:push(string)
-end
-
-function append_command(page_content, command, previous_command)
-  local trimmed_command = {}
-  local command_is_empty = true
-  local last_element = page_content:last()
-
-  for k, v in pairs(command) do
-    if previous_command[k] == v then
-      goto continue
-    end
-
-    command_is_empty = false
-    trimmed_command[k] = v
-    previous_command[k] = v
-
-    ::continue::
-  end
-
-  if command_is_empty then return end
-
-  if type(last_element) == "table" and not last_element.image and not last_element.hr then
-    for k, v in pairs(trimmed_command) do
-      last_element[k] = v
-    end
-
-    return
-  end
-
-  page_content:push(trimmed_command)
-end
-
-function generate_command(tag_stacks)
-  local command = {}
-
-  command.nowrap = tag_stacks.nowrap > 0
-  command.link = tag_stacks.link:last() or false
-  command.button = tag_stacks.button:last() or false
-  command.textbox = tag_stacks.textbox:last() or false
-  command.text_color = tag_stacks.text_color:last()
-  command.bg_color = tag_stacks.bg_color:last()
-
-  return command
-end
-
-function parser_error(token, msg)
-  return "[" .. token.line .. ":" .. token.column .. "] " .. msg
-end
-
-function shallow_copy_table(original)
+local function shallow_copy_table(original)
   local copy = {}
-
-  for k, v in pairs(original) do
-    copy[k] = v
-  end
-
+  for k, v in pairs(original) do copy[k] = v end
   return copy
 end
 
+local DEFAULT_WIDTH, MAX_WIDTH = 79, 512
+local DEFAULT_STYLE = {text_color="white", bg_color="black", nowrap=false}
+local function natural_number(raw, min, max)
+  local n = tonumber(raw)
+  if not n or n ~= math.floor(n) or n < min or n > max then return nil end
+  return n
+end
 
+local function check_attrs(node)
+  local a, name = node.attrs or {}, node.name
+  local function err(message)
+    return "[" .. (node.line or 1) .. ":" .. (node.column or 1) .. "] " .. message
+  end
+  local function number(key, min, max)
+    if a[key] ~= nil and not natural_number(a[key], min, max) then return err(key .. " must be an integer from " .. min .. " to " .. max) end
+  end
+  if name == "p" or name == "table" then
+    local e = number("width", 1, MAX_WIDTH)
+    if e then return e end
+    if a.align and not ({left=true, center=true, right=true, justify=name~="table"})[a.align] then
+      return err("Invalid align value: " .. a.align)
+    end
+  end
+  if name == "p" then
+    for key in pairs(a) do
+      if key~="width" and key~="align" and key~="indent" then
+        return err("Unknown paragraph attribute: "..key)
+      end
+    end
+    local e = number("indent", 0, MAX_WIDTH-1)
+    if e then return e end
+  elseif name == "table" then
+    local e = number("padding", 0, 8)
+    if e then return e end
+    if a.border and not ({full=true, half=true, inner=true, none=true, ["2"]=true, ["1"]=true, ["0"]=true})[a.border] then
+      return err('border must be "full", "half" or "none"')
+    end
+    if #node.children == 0 then return err("Table has no rows") end
+    if a.widths then
+      node.column_widths = {}
+      for entry in (a.widths .. ","):gmatch("(.-),") do
+        entry = entry:match("^%s*(.-)%s*$")
+        local size = entry == "auto" and false or natural_number(entry, 1, MAX_WIDTH)
+        if entry ~= "auto" and not size then return err('widths must contain integers or "auto"') end
+        -- false, unlike nil, keeps the column index.
+        node.column_widths[#node.column_widths+1] = size or false
+      end
+    end
+    if a.aligns then
+      node.column_aligns={}
+      for entry in (a.aligns..","):gmatch("(.-),") do
+        entry=entry:match("^%s*(.-)%s*$")
+        if not ({left=true,center=true,right=true,justify=true})[entry] then
+          return err("aligns must contain left, center, right or justify")
+        end
+        node.column_aligns[#node.column_aligns+1]=entry
+      end
+    end
+    local columns = math.max(#(node.column_widths or {}),#(node.column_aligns or {}))
+    for _, row in ipairs(node.children) do
+      columns = math.max(columns, #row.children)
+    end
+    if columns > 64 then return err("Table has too many columns (maximum 64)") end
+    node.columns = columns
+    local minimum = 0
+    for i=1, columns do
+      minimum = minimum + (node.column_widths and node.column_widths[i] or 1)
+    end
+    local padding = tonumber(a.padding) or 1
+    local outer = not a.border or a.border == "full" or a.border == "2"
+    if minimum + 2*padding*columns + columns-1 + (outer and 2 or 0) > MAX_WIDTH then
+      return err("Table exceeds " .. MAX_WIDTH .. " characters")
+    end
+  end
+  -- Recursively validate only table/paragraph layout attributes; legacy inline
+  -- tags keep their original permissive colour/name handling.
+  for _, child in ipairs(node.children) do
+    if type(child) == "table" then
+      local e = check_attrs(child)
+      if e then return e end
+    end
+  end
+end
 
--- Decode once per distinct file per page. The terminal palette belongs to
--- the whole browser, so only use the first frame's existing colour indices.
+-- Decode once per distinct file per page. Only the first frame and its
+-- existing native palette indices are used (no terminal palette changes).
 local function decode(raw)
   if type(raw) ~= "string" or #raw > 65536 then return end
   local ok, data = pcall(textutils.unserialize, raw)
@@ -572,108 +478,385 @@ local function decode(raw)
     for j = 1, 3 do
       if type(row[j]) ~= "string" then return end
       width = width or #row[j]
-      if width == 0 or width > 512 or #row[j] ~= width then return end
+      if width == 0 or width > MAX_WIDTH or #row[j] ~= width then return end
       if j > 1 then
         if row[j]:find("[^%x]") then return end
         row[j] = row[j]:lower()
       end
     end
   end
-  return { rows = frame, width = width }
+  return {rows=frame, width=width}
 end
 
--- Record physical rows once. Both the terminal and hit testing use these spans.
-layout = function(page, images)
-  local rows, cache, style = {{}}, {}, {}
-  local used, widest, afterImage, cells = 0, 1, false, 0
-  local function newline()
-    rows[#rows + 1] = {}
-    used, afterImage = 0, false
+local function new_row(style)
+  return {width=0, bg=style.bg_color or "black"}
+end
+local function plain_style(style)
+  return {text_color=style.text_color, bg_color=style.bg_color}
+end
+-- Rows store exact text and hit-test spans. Coordinates are always relative
+-- to their physical row, including when a row is embedded in a table cell.
+local function add_span(row, text, style, x, blit, gap)
+  if #text == 0 then return end
+  x = x or row.width+1
+  row[#row+1] = {x=x, text=text, fg=style.text_color, bg=style.bg_color,
+    link=style.link, button=style.button, textbox=style.textbox, blit=blit, gap=gap}
+  row.width = math.max(row.width, x+#text-1)
+end
+local function copy_row(target, source, offset)
+  -- Copy spans, not references: the source row is also used to size cells.
+  for _, span in ipairs(source) do
+    local part = shallow_copy_table(span)
+    part.x = part.x+offset
+    target[#target+1] = part
   end
-  local function span(text, line)
-    if afterImage then newline() end
-    local row = rows[#rows]
-    row[#row + 1] = {
-      x = used + 1, text = text, line = line,
-      fg = style.text_color, bg = style.bg_color,
-      button = style.button, link = style.link, textbox = style.textbox,
-    }
-    used = used + #text
-    widest = math.max(widest, used)
-  end
-  for _, item in ipairs(page.content) do
-    if item == "\n" then
-      newline()
-    elseif type(item) == "string" then
-      span(item)
-    elseif item.image then
-      if used > 0 then newline() end
-      local attr = item.image
-      local key = attr.src or ""
-      if cache[key] == nil then cache[key] = decode(images[key]) or false end
-      local img = cache[key]
-      if img and cells + img.width * #img.rows <= 131072 then
-        cells = cells + img.width * #img.rows
-        for i, triplet in ipairs(img.rows) do
-          if i > 1 then newline() end
-          rows[#rows].image, rows[#rows].align = triplet, attr.align
+  target.width = math.max(target.width, offset+source.width)
+end
+
+local function alignment_gap(width, used, align)
+  local gap = math.max(0, width-used)
+  if align == "center" then return math.floor(gap/2)
+  elseif align == "right" then return gap
+  else return 0 end
+end
+
+local function align_rows(rows, width, align, indent)
+  for _, row in ipairs(rows) do
+    local shift = indent or 0
+    local limit = width
+    if align == "justify" and row.wrapped and row.width < limit then
+      -- Stretch only inter-word whitespace, never the indentation or trailing
+      -- padding. The last line and explicitly broken lines aren't justified.
+      local gaps = {}
+      for j, part in ipairs(row) do if part.gap then gaps[#gaps+1] = j end end
+      if #gaps > 0 then
+        local extra = limit-row.width
+        local each, rest, offset, which = math.floor(extra/#gaps), extra%#gaps, 0, 1
+        for j, part in ipairs(row) do
+          part.x = part.x + offset
+          if j == gaps[which] then
+            local add = each + (which <= rest and 1 or 0)
+            part.text = part.text .. string.rep(" ", add)
+            offset, which = offset+add, which+1
+          end
         end
-        used = img.width
-        widest = math.max(widest, used)
-      else
-        span(attr.alt or "[Image unavailable]")
+        row.width = row.width+extra
       end
-      afterImage = true
-    elseif item.hr then
-      span("", item.hr ~= "" and item.hr or "-")
-    else
-      for k, v in pairs(item) do style[k] = v end
     end
-    local row = rows[#rows]
-    row.bg = style.bg_color
+    shift = shift + alignment_gap(limit, row.width, align)
+    for _, part in ipairs(row) do part.x = part.x+shift end
+    row.width = row.width+shift
+    -- A paragraph's left/right margin is not a clickable span.
   end
-  page.rows, page.width, page.line_count = rows, widest, #rows
+  return rows
+end
+
+local layout_nodes, layout_table
+
+-- A flow maintains styled words, not just strings. A single word may cross
+-- several colour/link tags; its whole length is measured before wrapping.
+layout_nodes = function(nodes, width, env, initial, options)
+  options = options or {}
+  width = math.max(1, width)
+  local rows = {new_row(initial)}
+  local word, gap, word_len, gap_len = {}, {}, 0, 0
+  local after_block = false
+  local function current() return rows[#rows] end
+  local function limit() return width end
+  local function newline(style, wrapped)
+    current().wrapped = wrapped or false
+    rows[#rows+1] = new_row(style)
+    after_block = false
+  end
+  local function start_inline(style)
+    if after_block then newline(style) end
+  end
+  local function append_piece(text, style, stretch)
+    add_span(current(), text, style, nil, nil, stretch)
+  end
+  local function emit_gap(style, stretching)
+    local room = math.max(0, limit()-current().width)
+    for _, part in ipairs(gap) do
+      local text = part.text:sub(1, room)
+      append_piece(text, part.style, stretching)
+      room = room-#text
+    end
+    gap, gap_len = {}, 0
+  end
+  local function flush_word(style)
+    if word_len == 0 then return end
+    start_inline(style)
+    if current().width > 0 and current().width + gap_len + word_len > limit() then
+      newline(word[1].style, true)
+      gap, gap_len = {}, 0
+    end
+    -- Existing leading spaces are kept, but cannot consume the entire line.
+    if current().width == 0 and gap_len+word_len > limit() then gap, gap_len = {}, 0 end
+    emit_gap(style, current().width > 0)
+    for _, part in ipairs(word) do
+      local text, pos = part.text, 1
+      while pos <= #text do
+        local room = limit()-current().width
+        if room <= 0 then newline(part.style, true); room = limit() end
+        local count = math.min(room, #text-pos+1)
+        append_piece(text:sub(pos,pos+count-1), part.style)
+        pos = pos+count
+      end
+    end
+    word, word_len = {}, 0
+  end
+  local function flush(style)
+    flush_word(style)
+    if gap_len > 0 then start_inline(style); emit_gap(style, false) end
+  end
+  local function feed(text, style)
+    if text == "" then return end
+    if text == "\n" then
+      if after_block then gap,gap_len={},0 else flush(style) end
+      newline(style); return
+    end
+    if style.nowrap then
+      flush(style); start_inline(style)
+      local max_width=options.clip and limit() or MAX_WIDTH
+      text = text:sub(1,math.max(0,max_width-current().width))
+      append_piece(text, style)
+      return
+    end
+    local pos=1
+    while pos <= #text do
+      local is_space = text:sub(pos,pos):match("%s") ~= nil
+      local _, last = text:find(is_space and "^%s+" or "^%S+", pos)
+      local chunk = text:sub(pos,last)
+      if is_space then
+        flush_word(style)
+        gap[#gap+1] = {text=chunk, style=style}
+        gap_len = gap_len+#chunk
+      else
+        word[#word+1] = {text=chunk, style=style}
+        word_len = word_len+#chunk
+      end
+      pos=last+1
+    end
+  end
+  local function block(block_rows, style)
+    -- Whitespace separating block tags is not a separate rendered line.
+    flush_word(style)
+    gap, gap_len = {}, 0
+    if current().width > 0 or after_block then newline(style) end
+    rows[#rows] = block_rows[1]
+    for i=2,#block_rows do rows[#rows+1]=block_rows[i] end
+    after_block = true
+  end
+  local function image(node, style)
+    local a = node.attrs
+    local key = a.src or ""
+    if env.cache[key] == nil then env.cache[key]=decode(env.images[key]) or false end
+    local img = env.cache[key]
+    if not img or env.cells+img.width*#img.rows > 131072 then
+      local alt_rows = layout_nodes({a.alt or "[Image unavailable]"}, width, env, style, {clip=options.clip})
+      block(align_rows(alt_rows,width,a.align), style)
+      return
+    end
+    env.cells=env.cells+img.width*#img.rows
+    local img_width=width
+    local result, w = {}, options.clip and math.min(img_width,img.width) or img.width
+    for _, triplet in ipairs(img.rows) do
+      local row = new_row(style)
+      local x = 1+alignment_gap(img_width,w,a.align)
+      -- Images are never hit targets, even when surrounded by a link.
+      add_span(row,triplet[1]:sub(1,w),plain_style(style),x,{triplet[2]:sub(1,w),triplet[3]:sub(1,w)})
+      result[#result+1] = row
+    end
+    block(result,style)
+  end
+  local visit
+  visit = function(children, style)
+    for _, node in ipairs(children) do
+      if type(node) == "string" then
+        feed(node,style)
+      else
+        local name,a=node.name,node.attrs
+        if name == "img" then
+          image(node,style)
+        elseif name == "hr" then
+          flush(style); start_inline(style)
+          local line = a.line and a.line~="" and a.line or "-"
+          local room = math.max(0,limit()-current().width)
+          append_piece(line:rep(math.ceil(room/#line)):sub(1,room), style)
+          after_block=true
+        elseif name == "br" then
+          feed("\n",style)
+        elseif name == "p" then
+          local indent = math.min(tonumber(a.indent) or 0,width-1)
+          local w = math.min(tonumber(a.width) or (width-indent),width-indent)
+          local result=layout_nodes(node.children,w,env,style,{clip=true})
+          block(align_rows(result,w,a.align,indent),style)
+        elseif name == "table" then
+          block(layout_table(node,width,env,style),style)
+        else
+          local next_style=shallow_copy_table(style)
+          if name=="color" then
+            next_style.text_color=a.text or style.text_color;next_style.bg_color=a.bg or style.bg_color
+          elseif name=="link" then
+            next_style.link=a.src;next_style.text_color="blue"
+          elseif name=="button" then
+            next_style.button=a.id;next_style.text_color="yellow"
+          elseif name=="textbox" then
+            next_style.textbox=a.id;next_style.text_color="green"
+          elseif name=="nowrap" then
+            flush(style)
+            next_style.nowrap=true
+          end
+          current().bg=next_style.bg_color
+          if name=="link" then feed(string.char(187),next_style)
+          elseif name=="button" then feed(string.char(30),next_style)
+          elseif name=="textbox" then feed("<[",next_style) end
+          visit(node.children,next_style)
+          if name=="nowrap" then flush(next_style) end
+          -- A colour open across newline fills that row, as in the old renderer.
+          current().bg=style.bg_color
+        end
+      end
+    end
+  end
+  visit(nodes,initial)
+  if after_block then gap,gap_len={},0 else flush(initial) end
+  -- Avoid invisible trailing lines and keep one row for an empty page/cell.
+  while #rows>1 and current().width==0 do table.remove(rows) end
+  return rows
+end
+
+layout_table = function(node, available, env, style)
+  local a,n=node.attrs,node.columns
+  local widths, requested={}, node.column_widths or {}
+  local border=({["0"]="none",["1"]="half",["2"]="full",inner="half"})[a.border] or a.border or "full"
+  local outer = border=="full"
+  local padding = tonumber(a.padding) or 1
+  local overhead = n-1 + (outer and 2 or 0) + 2*padding*n
+  local fixed,auto=0,0
+  for i=1,n do
+    local w=requested[i] or nil
+    widths[i]=w or false
+    if w then fixed=fixed+w else auto=auto+1 end
+  end
+  local room=math.max(auto,math.min(tonumber(a.width) or available,MAX_WIDTH)-overhead-fixed)
+  -- Explicit widths are preserved; only unspecified columns share the
+  -- remaining space. A wide explicit table can expand the page horizontally.
+  local extra=auto>0 and room%auto or 0
+  local each=auto>0 and math.floor(room/auto) or 0
+  local seen,total=0,overhead
+  for i=1,n do
+    if not widths[i] then seen=seen+1;widths[i]=each+(seen<=extra and 1 or 0) end
+    total=total+widths[i]
+  end
+  local border_style=plain_style(style)
+  border_style.text_color=a.bordercolor or style.text_color
+  local spacer=plain_style(style)
+  local rows={}
+  local function line()
+    local row=new_row(style)
+    local pieces={}
+    if outer then pieces[#pieces+1]="+" end
+    for i=1,n do
+      pieces[#pieces+1]=string.rep("-",widths[i]+padding*2)
+      if i<n or outer then pieces[#pieces+1]="+" end
+    end
+    add_span(row,table.concat(pieces),border_style)
+    rows[#rows+1]=row
+  end
+  if outer then line() end
+  for r,source_row in ipairs(node.children) do
+    local cells, height={},1
+    for i=1,n do
+      local cell=source_row.children[i]
+      local cell_style=shallow_copy_table(style)
+      local content=layout_nodes(cell and cell.children or {}, widths[i],env,cell_style,{clip=true})
+      align_rows(content,widths[i],node.column_aligns and node.column_aligns[i])
+      cells[i]={rows=content,style=cell_style}
+      height=math.max(height,#content)
+    end
+    for y=1,height do
+      local row=new_row(style)
+      if outer then add_span(row,"|",border_style) end
+      for i=1,n do
+        local cell=cells[i]
+        local x=row.width+1
+        local src=cell.rows[y]
+        local fill=plain_style(cell.style)
+        if src then fill.bg_color=src.bg end
+        add_span(row,(" "):rep(widths[i]+2*padding),fill)
+        if src then copy_row(row,src,x-1+padding) end
+        if i<n or outer then add_span(row,border=="none" and " " or "|",border=="none" and spacer or border_style) end
+      end
+      rows[#rows+1]=row
+    end
+    if border~="none" and (r<#node.children or outer) then line() end
+  end
+  local offset=alignment_gap(available,total,a.align)
+  for _, row in ipairs(rows) do
+    for _, span in ipairs(row) do span.x=span.x+offset end
+    row.width=row.width+offset
+  end
+  return rows
+end
+
+local function layout(page, width)
+  local rows=layout_nodes(page.content,width,{cache={},images=page.images,cells=0},DEFAULT_STYLE)
+  local widest=width
+  for _, row in ipairs(rows) do widest=math.max(widest,row.width) end
+  page.rows,page.width,page.line_count,page.layout_width=rows,widest,#rows,width
+end
+
+---Parse MTML and layout the physical rows at a stable viewport width.
+---The optional third parameter is measured in terminal characters.
+function mod.page_from_mtml(mtml, images, width)
+  if type(mtml) ~= "string" then return nil, "String expected got "..type(mtml).." instead" end
+  mtml=mtml:gsub("\r\n","\n"):gsub("\r","\n")
+  local tokens,err=lex(mtml)
+  if not tokens then return nil,err end
+  local tree,parse_error=parse_tree(tokens)
+  if not tree then return nil,parse_error end
+  local invalid=check_attrs(tree)
+  if invalid then return nil,invalid end
+  local page={content=tree.children,title="Untitled",images=type(images)=="table" and images or {}}
+  layout(page,natural_number(width,1,MAX_WIDTH) or DEFAULT_WIDTH)
+  return page
 end
 
 function mod.get_page_size(page)
-  return page.width, page.line_count
+  return page.width,page.line_count
 end
 
-function mod.render_page(terminal, page, scroll)
-  local width, height = terminal.getSize()
-  local buttons = array {}
-  local first = math.max(1, math.min(scroll or 1, page.line_count))
+-- The render and hit-test paths share the exact same clipped row spans.
+function mod.render_page(terminal,page,scroll)
+  local width,height=terminal.getSize()
+  local buttons=array {}
+  local first=math.max(1,math.min(math.floor(scroll or 1),page.line_count))
   terminal.setBackgroundColor(colors.black)
   terminal.setTextColor(colors.white)
   terminal.clear()
-  for y = 1, math.min(height, page.line_count - first + 1) do
-    local row = page.rows[first + y - 1]
-    if row.bg and row.bg ~= "black" then
+  for y=1,math.min(height,page.line_count-first+1) do
+    local row=page.rows[first+y-1]
+    if row.bg and row.bg~="black" then
       terminal.setBackgroundColor(colors[row.bg] or colors.white)
-      terminal.setCursorPos(1, y)
+      terminal.setCursorPos(1,y)
       terminal.clearLine()
     end
-    if row.image then
-      local r = row.image
-      local gap = math.max(0, width - #r[1])
-      local x = row.align == "center" and math.floor(gap / 2)
-          or row.align == "right" and gap or 0
-      terminal.setCursorPos(x + 1, y)
-      terminal.blit(r[1]:sub(1,width), r[2]:sub(1,width), r[3]:sub(1,width))
-    else
-      for _, part in ipairs(row) do
-        local room = width - part.x + 1
-        if room > 0 then
-          local text = part.line and part.line:rep(math.ceil(room / #part.line)) or part.text
-          text = text:sub(1, room)
+    for _,part in ipairs(row) do
+      local room=width-part.x+1
+      if room>0 then
+        local text=part.text:sub(1,room)
+        terminal.setCursorPos(part.x,y)
+        if part.blit then
+          terminal.blit(text,part.blit[1]:sub(1,room),part.blit[2]:sub(1,room))
+        else
           terminal.setTextColor(colors[part.fg] or colors.white)
           terminal.setBackgroundColor(colors[part.bg] or colors.black)
-          terminal.setCursorPos(part.x, y)
           terminal.write(text)
-          if part.button or part.link or part.textbox then
-            buttons:push({y = y, left = part.x, right = part.x + #text - 1,
-              button = part.button or nil, link = part.link or nil, textbox = part.textbox or nil})
-          end
+        end
+        if #text>0 and (part.button or part.link or part.textbox) then
+          buttons:push({y=y,left=part.x,right=part.x+#text-1,
+            button=part.button,link=part.link,textbox=part.textbox})
         end
       end
     end
@@ -681,9 +864,9 @@ function mod.render_page(terminal, page, scroll)
   return buttons
 end
 
-function mod.get_button_at(buttons, x, y)
-  for _, hit in ipairs(buttons) do
-    if hit.y == y and x >= hit.left and x <= hit.right then return hit end
+function mod.get_button_at(buttons,x,y)
+  for _,hit in ipairs(buttons) do
+    if hit.y==y and x>=hit.left and x<=hit.right then return hit end
   end
 end
 
