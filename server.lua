@@ -473,6 +473,17 @@ local function runUI()
     local function canvas(p,x,y,w,h,fn)
         return p:addCanvas{x=x,y=y,width=math.max(1,w),height=math.max(1,h),background=C.black,draw=fn}
     end
+    -- One-pixel-block rules from CC's native semigraphics charset.
+    -- A horizontal stripe uses the two middle blocks of a 2x3 cell;
+    -- the vertical stripe uses the three left blocks.
+    local function rule(p,x,y,w,h,vertical,major)
+        local glyph=string.char(vertical and 149 or 140)
+        local c=canvas(p,x,y,w,h,function(_,buf)
+            buf:fill(1,1,w,h,glyph,major and C.lightGray or C.gray,C.black)
+        end)
+        c.disabled=true
+        return c
+    end
     local function status(s)
         notice=s
         if drawStatus then drawStatus() end
@@ -613,7 +624,7 @@ local function runUI()
         modal=main:addFrame{x=math.floor((W-w)/2)+1,y=math.floor((H-h)/2)+1,width=w,height=h,background=C.gray,z=50}
         label(modal,1,1,w," "..title,C.white,C.blue)
         label(modal,2,2,w-2,message or "",C.white)
-        local inputs={}
+        local inputs,inputControls={},{}
         local function submit()
             local v={};for k,read in pairs(inputs)do v[k]=read()end
             closeModal();done(v)
@@ -630,9 +641,13 @@ local function runUI()
             else
                 local input=modal:addInput{x=x,y=y,width=w-x,height=1,text=field.value,background=C.black,foreground=C.white,z=2}
                 inputs[field.key]=function()return input.text end
-                input:onEnter(submit)
+                inputControls[#inputControls+1]=input
                 if i==1 then input:focus()end
             end
+        end
+        for i,input in ipairs(inputControls)do
+            local nextInput=inputControls[i+1]
+            input:onEnter(function()if nextInput then nextInput:focus()else submit()end end)
         end
         button(modal,2,h-1,9,"Cancel",function()closeModal();if box then box:focus()end end,C.black)
         button(modal,w-13,h-1,12,confirm or "OK",submit,C.blue)
@@ -808,8 +823,12 @@ local function runUI()
         end},
         {id="hr",group="Layout",label="Horizontal rule",key="h",fields=function()return {f("line","Character","-")}end,make=function(v)return v.line=="-"and "<hr/>"or "<hr "..attr("line",v.line~=""and v.line or "-").."/>"end},
         {id="br",group="Layout",label="Line break",key="r",make=function()return "<br/>"end},
-        {id="link",group="Inputs",label="Link",key="l",fields=function()return {f("src","Address",hostname.."/home")}end,make=function(v,s)return wrap("link",assert(attr("src",v.src),"Address required"),s~=""and s or "Link text")end},
-        {id="button",group="Inputs",label="Button",key="b",fields=function()return {f("id","Button ID","details")}end,make=function(v,s)return wrap("button",assert(attr("id",v.id),"ID required"),s~=""and s or "Button")end},
+        {id="link",group="Inputs",label="Link",key="l",fields=function(s)
+            return {f("src","Address",hostname.."/home"),f("text","Link text",s:find("[\r\n]") and "" or s)}
+        end,make=function(v,s)return wrap("link",assert(attr("src",v.src),"Address required"),v.text~="" and v.text or s~=""and s or "Link text")end},
+        {id="button",group="Inputs",label="Button",key="b",fields=function(s)
+            return {f("id","Button ID","details"),f("text","Button text",s:find("[\r\n]") and "" or s)}
+        end,make=function(v,s)return wrap("button",assert(attr("id",v.id),"ID required"),v.text~="" and v.text or s~=""and s or "Button")end},
         {id="textbox",group="Inputs",label="Textbox",key="x",fields=function()return {f("id","Input ID","query")}end,make=function(v,s)return wrap("textbox",assert(attr("id",v.id),"ID required"),s~=""and s or "Enter text")end},
         {id="img",group="Media",label="BIMG image",key="i",fields=function()
             local imgs={};for _,p in ipairs(childPaths("images"))do if p:match("%.bimg$") and not fs.isDir(p)then imgs[#imgs+1]=name(p)end end
@@ -827,10 +846,10 @@ local function runUI()
             safe(function()
                 local inserted,lo,hi=tag.make(v,text)
                 -- On dialog close the TextBox cursor and selection still belong to the same draft.
-                replaceSelection(inserted,lo,hi);status("Inserted <"..tag.id.."> | Alt+"..tag.key:upper())
+                replaceSelection(inserted,lo,hi);status("Inserted <"..tag.id.."> | LAlt+"..tag.key:upper())
             end)
         end
-        local fields=tag.fields and tag.fields()or {}
+        local fields=tag.fields and tag.fields(text)or {}
         if #fields>0 then showDialog("Insert <"..tag.id..">","Set attributes (click options to cycle)",fields,apply,"Insert")else apply({})end
     end
     openTag=function(group,x,y)
@@ -840,7 +859,7 @@ local function runUI()
         menu=main:addFrame{x=clamp(x,1,W-w+1),y=clamp(y,1,H-h+1),width=w,height=h,background=C.gray,z=40}
         label(menu,1,1,w," Insert MTML tag",C.white,C.blue)
         for i,tag in ipairs(choices)do
-            local t=tag;button(menu,1,i+1,w,string.format("%-18s Alt+%s",t.label,t.key:upper()),function()insertTag(t)end,C.gray)
+            local t=tag;button(menu,1,i+1,w,string.format("%-18s LAlt+%s",t.label,t.key:upper()),function()insertTag(t)end,C.gray)
         end
     end
     local function makeTree(p,x,y,w,h)
@@ -979,10 +998,12 @@ local function runUI()
             local tab=v[1];button(screen,x,2,v[3],v[2],function()switch(tab)end,view==tab and C.lightBlue or C.gray,view==tab and C.black or C.white);x=x+v[3]
         end
         local bx=W-30;button(screen,bx,2,8,"Reload",function()refreshContent()end);button(screen,bx+8,2,9,"Console",console);button(screen,bx+17,2,6,"Stop",stop);button(screen,bx+23,2,8,"Update",updateServer)
-        local logH=view=="logs"and H-3 or H>=28 and 8 or 0
-        local bodyH=H-3-logH
+        rule(screen,1,3,W,1,false,true)
+        local bodyTop=4
+        local logH=view=="logs"and H-4 or H>=28 and 9 or 0
+        local bodyH=H-4-logH
         if view=="files"then
-            local body=screen:addFrame{x=1,y=3,width=W,height=bodyH,background=C.black}
+            local body=screen:addFrame{x=1,y=bodyTop,width=W,height=bodyH,background=C.black}
             label(body,1,1,W,"",C.white,C.gray)
             local tx=1
             for _,a in ipairs({{"+ File",7,function()make(false)end},{"+ Dir",6,function()make(true)end},{"Copy",6,copy},{"Paste",7,paste},{"Ren",5,rename},{"Del",5,delete}})do
@@ -990,15 +1011,16 @@ local function runUI()
             end
             button(body,W-14,1,7,"Eject",eject);button(body,W-7,1,8,"Open >",openSelected,C.blue)
             local tw=W>=65 and math.floor(W*.31)or W
-            label(body,1,2,tw," Locations",C.white,C.gray)
-            makeTree(body,1,3,tw,bodyH-3)
+            rule(body,1,2,W,1,false,false)
+            label(body,1,3,tw," Locations",C.white,C.gray)
+            makeTree(body,1,4,tw,bodyH-4)
             if tw<W then
-                canvas(body,tw+1,2,1,bodyH-2,function(_,buf)buf:fill(1,1,1,bodyH-2," ",C.white,C.gray)end).disabled=true
-                safe(function()detail(body,tw+2,2,W-tw-1,bodyH-2)end)
+                rule(body,tw+1,3,1,bodyH-3,true,false)
+                safe(function()detail(body,tw+2,3,W-tw-1,bodyH-3)end)
             end
             label(body,1,bodyH,W," Selected: "..pathText(selected)..(clipboard and " | Copied: "..name(clipboard.path)or ""),C.lightGray,C.gray)
         elseif view=="editor"then
-            local body=screen:addFrame{x=1,y=3,width=W,height=bodyH,background=C.black}
+            local body=screen:addFrame{x=1,y=bodyTop,width=W,height=bodyH,background=C.black}
             label(body,1,1,W," "..(doc and pathText(doc.path)or "No file open"),C.white,C.gray)
             if doc then
                 dirtyLabel=label(body,W-10,1,11,doc.text~=doc.original and "Modified"or "Saved",doc.text~=doc.original and C.yellow or C.lightGray,C.gray)
@@ -1011,11 +1033,13 @@ local function runUI()
                     label(body,1,3,W,"",C.white,C.gray);local xx=1
                     for _,g in ipairs({"Text","Layout","Inputs","Media","All"})do
                         local group=g;local at=xx;local bw=#g+4
-                        button(body,xx,3,bw,g.." v",function()openTag(group,at,6)end,C.black,C.lightBlue);xx=xx+bw
+                        button(body,xx,3,bw,g.." v",function()openTag(group,at,bodyTop+3)end,C.black,C.lightBlue);xx=xx+bw
                     end
-                    if W>=70 then label(body,xx,3,W-xx+1," Alt+key | Ctrl+S",C.lightGray,C.gray)end
+                    if W>=70 then label(body,xx,3,W-xx+1," LAlt+key | Ctrl+S",C.lightGray,C.gray)end
                     top=4
                 end
+                rule(body,1,top,W,1,false,false)
+                top=top+1
                 if imageMode then imagePanel(body,1,top,W,bodyH-top,doc.text,true)
                 else
                     local bh=bodyH-top
@@ -1026,12 +1050,18 @@ local function runUI()
                         local lines=rawget(box,"_lines")or split(box.text);local off=rawget(box,"_viewY")or 0
                         for r=1,math.min(bh,#lines-off)do buf:blit(1,r,string.format("%3d ",r+off):sub(-4),C.lightGray,C.black)end
                     end);numberCanvas.disabled=true
+                    -- Keep the line numbers and text visually separate without widening the gutter.
+                    rule(body,4,top,1,bh,true,false)
                 end
                 label(body,1,bodyH,W," "..(isMTML()and "MTML"or doc.path:lower():match("%.bimg$")and "BIMG"or "Text").." | Ctrl+S save",C.lightGray,C.gray)
                 cursorLabel=label(body,W-19,bodyH,20,"",C.lightGray,C.gray);updateCursor()
             else label(body,2,3,W-2,"Select a file in Files and choose Open.",C.lightGray)end
         end
-        if logH>0 then logPanel(screen,H-logH,logH)end
+        if view=="logs"then logPanel(screen,bodyTop,logH)
+        elseif logH>0 then
+            rule(screen,1,H-logH,W,1,false,true)
+            logPanel(screen,H-logH+1,logH-1)
+        end
         label(screen,1,H,W,"",C.white,C.blue);statusLabel=label(screen,1,H,W,"",C.white,C.blue);countLabel=label(screen,W-18,H,19,"",C.white,C.blue);drawStatus()
     end
     switch=function(v)capture();view=v;logScroll=0;rebuild()end
@@ -1058,8 +1088,15 @@ local function runUI()
             W,H=native.getSize();basalt.update(table.unpack(event));rebuild();skip=true
         elseif ev=="key"then
             held[k]=true
-            local ctrl=held[keys.leftCtrl]or held[keys.rightCtrl];local alt=held[keys.leftAlt]or held[keys.rightAlt]
+            local ctrl=held[keys.leftCtrl]or held[keys.rightCtrl]
+            local altGr=held[keys.rightAlt]
+            local alt=held[keys.leftAlt] and not altGr
             if k==keys.escape and (modal or menu)then cleanDialog();if box then box:focus()end;skip=true
+            -- Right Alt is AltGr on international keyboards. Windows can also
+            -- report a synthetic left Ctrl while it is held. Do not execute
+            -- shortcut keys or let Basalt interpret them as Ctrl+A/C/X/V.
+            -- The subsequent printable char event must reach the focused input.
+            elseif altGr then skip=true
             elseif not modal and k==keys.f5 then refreshContent();skip=true
             elseif not modal and ctrl and k==keys.s and view=="editor"then save();skip=true
             elseif not modal and alt and view=="editor"and box and isMTML()then
@@ -1069,7 +1106,7 @@ local function runUI()
                 replaceSelection(box:getClipboard()or "");skip=true
             end
         elseif ev=="key_up"then held[k]=nil
-        elseif ev=="char"and (held[keys.leftAlt]or held[keys.rightAlt]or held[keys.leftCtrl]or held[keys.rightCtrl])then skip=true
+        elseif ev=="char"and not held[keys.rightAlt] and (held[keys.leftAlt]or held[keys.leftCtrl]or held[keys.rightCtrl])then skip=true
         elseif ev=="paste"and box and not modal and not menu and main:getFocused()==box then
             replaceSelection((tostring(k):gsub("\r\n","\n"):gsub("\r","\n")));skip=true
         elseif ev=="mouse_click"and (modal or menu)then
