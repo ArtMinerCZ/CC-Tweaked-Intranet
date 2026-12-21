@@ -73,7 +73,12 @@ local function button(parent,x,y,w,text,fn,fg,bg,disabled)
     w=math.max(1,w)
     local b=parent:addButton({x=x,y=y,width=w,height=1,text=clip(text,w),foreground=fg or C.white,background=bg or C.gray,disabled=disabled==true,z=2})
     if not disabled then
-        if b.setStateStyle then b:setStateStyle("hover",{background=theme().accent,foreground=C.black}) end
+        -- Vanilla CC terminals have no reliable mouse_move/mouseLeave event.
+        -- Keep the normal colors on hover; Basalt's native pressed state
+        -- still provides feedback until mouse_up.
+        if b.setStateStyle then
+            b:setStateStyle("hover",{background=bg or C.gray,foreground=fg or C.white})
+        end
         b:onClick(function(_,mouse) if mouse==1 or mouse==nil then fn() end end)
     end
     return b
