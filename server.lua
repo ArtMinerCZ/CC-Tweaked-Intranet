@@ -444,11 +444,15 @@ local function runUI()
     local W,H=native.getSize()
     local view="files"
     local selected, expanded="",{[""]=true,pages=true,images=true,addons=true}
-    local filesScroll, logScroll, imageX, imageY=0,0,0,0
+    local filesScroll, detailScroll, logScroll, imageX, imageY=0,0,0,0,0
+    local treeAnchor, focusTreePath, selectedDisk, lastFileClick
+    local pendingActions={}
+    local function queueAction(fn)pendingActions[#pendingActions+1]=fn end
     local paused, pauseHistory=false,nil
     local mounts, driveNames={},{}
     local diskEpoch={}
     local clipboard, doc, box, imageMode
+    local softWrap=true
     local screen, modal, menu, logCanvas, statusLabel, countLabel, dirtyLabel, numberCanvas, cursorLabel
     local notice="Server is running."
     local exiting, wantedUpdate, consoleCommand=false,false,nil
@@ -464,10 +468,17 @@ local function runUI()
     local function label(p,x,y,w,s,fg,bg)
         return p:addLabel{x=x,y=y,width=math.max(1,w),height=1,text=clip(s,w),foreground=fg or C.white,background=bg or false}
     end
-    local function button(p,x,y,w,s,fn,bg,fg)
-        local b=p:addButton{x=x,y=y,width=w,height=1,text=clip(s,w),background=bg or C.gray,foreground=fg or C.white,z=2}
+    local function button(p,x,y,w,s,fn,bg,fg,height)
+        local h=height or 1
+        local b=p:addButton{x=x,y=y,width=w,height=h,text=clip(s,w),background=bg or C.gray,foreground=fg or C.white,z=2}
         b:setStateStyle("hover",{background=bg or C.gray,foreground=fg or C.white})
-        b:onClick(function(_,mouse)if mouse==1 or mouse==nil then fn()end end)
+        -- Basalt dispatches mouse events against its current child list. Never
+        -- destroy/rebuild that list from inside a mouse-down callback.
+        b:on("clickUp",function(_,mouse,cx,cy)
+            if mouse==1 and cx>=1 and cx<=w and cy>=1 and cy<=h then
+                lastFileClick=nil;queueAction(fn)
+            end
+        end)
         return b
     end
     local function canvas(p,x,y,w,h,fn)
@@ -502,35 +513,59 @@ local function runUI()
     local function diskToken(p)
         local m=mountFor(p);return m and (m.side..":"..tostring(m.id)..":"..tostring(diskEpoch[m.side]or 0)) or nil
     end
+    local function selectPath(p,reveal)
+        if p~=selected then detailScroll=0;imageX,imageY=0,0;lastFileClick=nil end
+        selected=p;selectedDisk=diskToken(p)
+        if reveal then
+            focusTreePath=p
+            local parent=fs.getDir(p)
+            while parent~="" do expanded[parent]=true;parent=fs.getDir(parent)end
+            expanded[""]=true
+        end
+    end
     local function refreshDrives()
         mounts,driveNames={},{}
-        for _,side in ipairs(peripheral.getNames())do
+        local seenSides,mountedSides={},{}
+        local names=peripheral.getNames();table.sort(names)
+        for _,side in ipairs(names)do
             local isDrive=peripheral.getType(side)=="drive" or (peripheral.hasType and peripheral.hasType(side,"drive"))
-            if isDrive then
-                driveNames[#driveNames+1]=side
+            if isDrive and not seenSides[side] then
+                seenSides[side]=true;driveNames[#driveNames+1]=side
                 local ok,path=pcall(peripheral.call,side,"getMountPath")
-                if ok and type(path)=="string" and fs.exists(path) then
-                    path=fs.combine("",path)
-                    local _,id=pcall(peripheral.call,side,"getDiskID")
-                    local _,title=pcall(peripheral.call,side,"getDiskLabel")
-                    mounts[path]={side=side,path=path,id=id,label=type(title)=="string" and title or nil}
+                if ok and type(path)=="string" then
+                    local normalized=fs.combine("",path)
+                    -- A drive must not advertise the HDD root. Multiple aliases
+                    -- of the same mount represent one location, not extra roots.
+                    if normalized~="" and fs.exists(normalized) and fs.isDir(normalized) then
+                        mountedSides[side]=true
+                        if not mounts[normalized] then
+                            local _,id=pcall(peripheral.call,side,"getDiskID")
+                            local _,title=pcall(peripheral.call,side,"getDiskLabel")
+                            mounts[normalized]={side=side,path=normalized,id=id,label=type(title)=="string" and title or nil}
+                        end
+                    end
                 end
             end
         end
-        table.sort(driveNames)
-        if not fs.exists(selected) then selected="" end
+        local empty={};for _,side in ipairs(driveNames)do if not mountedSides[side]then empty[#empty+1]=side end end;driveNames=empty
+        -- A selection on an ejected/replaced disk must never silently point at
+        -- a file with the same path on another disk.
+        if not fs.exists(selected) or selectedDisk~=diskToken(selected) then selectPath("",true)end
+        lastFileClick=nil
     end
     local function childPaths(p)
         if not fs.exists(p) or not fs.isDir(p) then return {} end
-        local out={}
+        local out,seen={},{}
         for _,n in ipairs(fs.list(p))do
             local path=fs.combine(p,n)
-            if not (p=="" and mounts[path]) then out[#out+1]=path end
+            if path~="" and path~=p and fs.getDir(path)==p and not mounts[path] and not seen[path] and fs.exists(path) then
+                seen[path]=true;out[#out+1]=path
+            end
         end
         table.sort(out,function(a,b)
             local ad,bd=fs.isDir(a),fs.isDir(b)
             if ad~=bd then return ad end
-            return a:lower()<b:lower()
+            local la,lb=a:lower(),b:lower();if la==lb then return a<b end;return la<lb
         end)
         return out
     end
@@ -587,6 +622,181 @@ local function runUI()
         for i,l in ipairs(ls)do if n<=#l then return i,n+1 end;n=n-#l-1 end
         return #ls,#ls[#ls]+1
     end
+    -- Soft wrapping is view-only. Basalt's _lines, _curLine, _curCol and
+    -- selection always refer to real source lines, never to the visual rows.
+    -- Keep native editing/clipboard operations, adding a separate row map,
+    -- wrapped viewport and pointer/key navigation to this TextBox instance.
+    local function installSoftWrap(tb)
+        local nativeKey,nativeMouse=tb.handleKey,tb.handleMouse
+        local rows,firstRow,lastRow,source,columns={}, {}, {}, nil, nil
+        local scroll,affinity,goalX=0,nil,nil
+        local dragStart,barDrag
+        local function rowMap()
+            -- Reserve a column for the scrollbar and one for the end caret.
+            local width=math.max(1,tb.width-2)
+            if source==tb.text and columns==width then return rows end
+            source,columns=tb.text,width
+            rows,firstRow,lastRow={}, {}, {}
+            for line,content in ipairs(tb._lines)do
+                firstRow[line]=#rows+1
+                local first=1
+                repeat
+                    local last=math.min(#content,first+width-1)
+                    if last<#content then
+                        local part=content:sub(first,last)
+                        local space=part:match(".*()%s")
+                        if space and part:sub(1,space):find("%S") then last=first+space-1 end
+                    end
+                    rows[#rows+1]={line=line,first=first,last=last}
+                    first=last+1
+                until first>#content
+                lastRow[line]=#rows
+            end
+            affinity=nil;goalX=nil
+            scroll=clamp(scroll,0,math.max(0,#rows-tb.height))
+            return rows
+        end
+        local function cursorRow()
+            rowMap()
+            local line,col=tb._curLine,tb._curCol
+            local r=affinity and rows[affinity]
+            if r and r.line==line and col>=r.first and col<=r.last+1 then
+                return affinity,col-r.first+1
+            end
+            local lo,hi=firstRow[line],lastRow[line]
+            while lo<hi do
+                local mid=math.floor((lo+hi+1)/2)
+                if rows[mid].first<=col then lo=mid else hi=mid-1 end
+            end
+            return lo,col-rows[lo].first+1
+        end
+        local function setScroll(v)
+            rowMap();scroll=clamp(v,0,math.max(0,#rows-tb.height));tb:markDirty()
+        end
+        local function ensure()
+            local r=cursorRow()
+            if r<=scroll then setScroll(r-1)
+            elseif r>scroll+tb.height then setScroll(r-tb.height)
+            else tb:markDirty()end
+        end
+        local function selectAnchor(line,col)
+            rawset(tb,"_selLine",line);rawset(tb,"_selCol",col)
+        end
+        local function place(r,x)
+            rowMap();r=clamp(r,1,#rows)
+            local target=rows[r]
+            rawset(tb,"_curLine",target.line)
+            rawset(tb,"_curCol",clamp(target.first+x-1,target.first,target.last+1))
+            affinity=r;ensure()
+        end
+        local function bar()
+            rowMap()
+            local max=math.max(0,#rows-tb.height)
+            local thumb=math.max(1,math.min(tb.height,math.floor(tb.height*tb.height/#rows)))
+            local travel=tb.height-thumb
+            return max,thumb,1+(max>0 and math.floor(travel*scroll/max+.5) or 0),travel
+        end
+        local function dragBar(y)
+            local max,_,_,travel=bar()
+            if travel>0 then setScroll(math.floor(clamp(y-1-barDrag,0,travel)*max/travel+.5))end
+        end
+        rawset(tb,"_softWrap",{
+            rows=rowMap,
+            offset=function()rowMap();return scroll end,
+            restore=function(v)affinity=nil;goalX=nil;setScroll(v or 0);ensure()end,
+        })
+        -- Replace only the TextBox pointer handlers, retaining Basalt's focus,
+        -- pressed state and mouse capture/dispatch (including outside drags).
+        for _,ev in ipairs({"click","drag","clickUp"})do
+            local handlers=rawget(tb,"_handlers")[ev]
+            if handlers then while #handlers>0 do tb:off(ev,handlers[#handlers])end end
+        end
+        tb:on("click",function(_,mouse,x,y)
+            if mouse~=1 then return end
+            goalX=nil;dragStart=nil;barDrag=nil
+            local max,thumb,top=bar()
+            if x==tb.width and max>0 then
+                if y>=top and y<top+thumb then barDrag=y-top
+                else barDrag=math.floor(thumb/2);dragBar(y)end
+                return
+            end
+            local shift=held[keys.leftShift]or held[keys.rightShift]
+            if shift then
+                if not tb._selLine then selectAnchor(tb._curLine,tb._curCol)end
+                dragStart={line=tb._selLine,col=tb._selCol}
+            else selectAnchor(nil,nil)end
+            place(scroll+y,math.max(1,x))
+            dragStart=dragStart or {line=tb._curLine,col=tb._curCol}
+        end)
+        tb:on("drag",function(_,mouse,x,y)
+            if mouse~=1 then return end
+            if barDrag~=nil then dragBar(y)
+            elseif dragStart then
+                selectAnchor(dragStart.line,dragStart.col)
+                if y<1 then setScroll(scroll-1)elseif y>tb.height then setScroll(scroll+1)end
+                place(scroll+clamp(y,1,tb.height),math.max(1,x))
+            end
+        end)
+        tb:on("clickUp",function()dragStart=nil;barDrag=nil end)
+        tb:on("blur",function()dragStart=nil;barDrag=nil end)
+        rawset(tb,"handleMouse",function(self,ev,dir,x,y)
+            if ev=="mouse_scroll"then
+                if self.disabled then return nil end
+                setScroll(scroll+dir);self:fire("scroll",dir,x,y);return self
+            end
+            return nativeMouse(self,ev,dir,x,y)
+        end)
+        rawset(tb,"handleKey",function(self,ev,key,isHeld)
+            if self.disabled then return end
+            local visualMove=ev=="key"and (key==keys.up or key==keys.down or key==keys.pageUp or key==keys.pageDown or key==keys.home or key==keys["end"])
+            if visualMove then
+                local r,x=cursorRow()
+                if held[keys.leftShift]or held[keys.rightShift]then
+                    if not self._selLine then selectAnchor(self._curLine,self._curCol)end
+                else selectAnchor(nil,nil)end
+                if key==keys.home then goalX=nil;place(r,1)
+                elseif key==keys["end"] then goalX=nil;place(r,rows[r].last-rows[r].first+2)
+                else
+                    goalX=goalX or x
+                    local delta=key==keys.up and -1 or key==keys.down and 1 or key==keys.pageUp and -self.height or self.height
+                    place(r+delta,goalX)
+                end
+                self:fire("key",key,isHeld);return
+            end
+            local oldLine,oldCol,oldText=self._curLine,self._curCol,self.text
+            nativeKey(self,ev,key,isHeld)
+            if oldLine~=self._curLine or oldCol~=self._curCol or oldText~=self.text
+                or ev=="key"and (key==keys.left or key==keys.right or key==keys.a and (held[keys.leftCtrl]or held[keys.rightCtrl]))then
+                affinity=nil;goalX=nil;ensure()
+            end
+        end)
+        rawset(tb,"render",function(self,buf)
+            rowMap()
+            buf:fill(1,1,self.width,self.height," ",self.foreground,self.background)
+            local al,ac,bl,bc=self._selLine,self._selCol,self._curLine,self._curCol
+            if al and (al>bl or al==bl and ac>bc)then al,ac,bl,bc=bl,bc,al,ac end
+            for y=1,math.min(self.height,#rows-scroll)do
+                local r=rows[scroll+y];local text=self._lines[r.line]
+                buf:blit(1,y,text:sub(r.first,r.last),self.foreground,self.background)
+                if al and (al~=bl or ac~=bc)and r.line>=al and r.line<=bl then
+                    local a=math.max(r.first,r.line==al and ac or 1)
+                    local b=math.min(r.last+(scroll+y==lastRow[r.line] and 1 or 0),r.line==bl and bc-1 or #text+1)
+                    if a<=b then
+                        local selected=text:sub(a,b)
+                        buf:blit(a-r.first+1,y,selected..string.rep(" ",b-a+1-#selected),self.selectionForeground,self.selectionBackground)
+                    end
+                end
+            end
+            local max,thumb,top=bar()
+            if max>0 then
+                buf:fill(self.width,1,1,self.height," ",self.foreground,self.scrollbarColor)
+                buf:fill(self.width,top,1,thumb," ",self.foreground,self.scrollbarThumbColor)
+            end
+            if main:getFocused()==self then
+                local r,x=cursorRow();self:setCursor(x,r-scroll,true,self.foreground)
+            end
+        end)
+    end
     -- Basalt 2.5 exposes selection text but not a cursor setter. Keep the
     -- pinned TextBox cursor/selection fields when switching views or inserting tags.
     local function capture()
@@ -596,6 +806,7 @@ local function runUI()
         local sl,sc=rawget(box,"_selLine"),rawget(box,"_selCol")
         doc.anchor=sl and offset(doc.text,sl,sc) or nil
         doc.viewY=rawget(box,"_viewY") or 0;doc.viewX=rawget(box,"_viewX") or 0
+        local soft=rawget(box,"_softWrap");if soft then doc.wrapY=soft.offset()end
     end
     local function positionBox()
         if not box or not doc then return end
@@ -604,6 +815,7 @@ local function runUI()
         if doc.anchor then local a,b=locate(doc.text,doc.anchor);rawset(box,"_selLine",a);rawset(box,"_selCol",b)else rawset(box,"_selLine",nil);rawset(box,"_selCol",nil)end
         rawset(box,"_viewY",clamp(doc.viewY or 0,math.max(0,l-box.height),l-1))
         rawset(box,"_viewX",clamp(doc.viewX or 0,math.max(0,c-box.width+1),c-1));box:markDirty()
+        local soft=rawget(box,"_softWrap");if soft then soft.restore(doc.wrapY)end
     end
     local function replaceSelection(text,lo,hi)
         capture();if not doc then return end
@@ -620,34 +832,87 @@ local function runUI()
     local function f(key,title,value,options)return{key=key,title=title,value=tostring(value or ""),options=options}end
     showDialog=function(title,message,fields,done,confirm)
         capture();cleanDialog()
-        local w=math.min(W-2,58);local h=math.min(H-2,5+#fields)
+        local w=math.min(W-2,58)
+        local fieldHeight,hasPalette=0,false
+        for _,field in ipairs(fields)do
+            fieldHeight=fieldHeight+(field.palette and 5 or 1)
+            hasPalette=hasPalette or field.palette
+        end
+        local h=math.min(H-2,5+fieldHeight+(hasPalette and 1 or 0))
         modal=main:addFrame{x=math.floor((W-w)/2)+1,y=math.floor((H-h)/2)+1,width=w,height=h,background=C.gray,z=50}
         label(modal,1,1,w," "..title,C.white,C.blue)
         label(modal,2,2,w-2,message or "",C.white)
         local inputs,inputControls={},{}
+        local preview
+        local function updatePreview()
+            if preview then
+                preview.foreground=C[(inputs.text and inputs.text()or "")]or C.white
+                preview.background=C[(inputs.bg and inputs.bg()or "")]or C.black
+            end
+        end
         local function submit()
             local v={};for k,read in pairs(inputs)do v[k]=read()end
             closeModal();done(v)
         end
+        local y=3
         for i,field in ipairs(fields)do
-            local y=i+2;local x=math.min(17,math.floor(w/3)+1)
-            label(modal,2,y,x-2,field.title,C.lightGray)
-            if field.options and #field.options>0 then
+            local x=math.min(17,math.floor(w/3)+1)
+            if field.palette then
+                local value=field.value
+                local titleLabel=label(modal,2,y,w-14,field.title,C.white)
+                local swatches={}
+                local defaultButton
+                local function selectColor(color)
+                    value=color
+                    titleLabel.text=field.title..": "..(value~=""and value or "default")
+                    for name,swatch in pairs(swatches)do swatch.text=name==value and "*"or " "end
+                    defaultButton.text=value==""and "Default *"or "Default"
+                    updatePreview()
+                end
+                defaultButton=button(modal,w-11,y,10,"Default",function()selectColor("")end,C.black,C.white)
+                -- 3 terminal columns by 2 rows = square on the native 6x9 font.
+                -- Two eight-colour rows fit even a 51x19 advanced computer.
+                local gridX=math.floor((w-31)/2)+1
+                local tray=canvas(modal,gridX-1,y+1,33,4,function(_,buf)
+                    buf:fill(1,1,33,4,string.char(127),C.gray,C.lightGray)
+                end)
+                tray.disabled=true
+                local dark={gray=true,blue=true,purple=true,brown=true,green=true,red=true,black=true}
+                local n=0
+                for _,color in ipairs(field.options)do
+                    if color~=""then
+                        local name=color
+                        local bx=gridX+(n%8)*4;local by=y+1+math.floor(n/8)*2
+                        swatches[name]=button(modal,bx,by,3," ",function()selectColor(name)end,C[name],dark[name]and C.white or C.black,2)
+                        n=n+1
+                    end
+                end
+                inputs[field.key]=function()return value end
+                selectColor(value)
+                y=y+5
+            elseif field.options and #field.options>0 then
+                label(modal,2,y,x-2,field.title,C.lightGray)
                 local at=1;for k,v in ipairs(field.options)do if v==field.value then at=k end end
                 local b;b=button(modal,x,y,w-x,field.options[at]~="" and field.options[at] or "(default)",function()
                     at=at%#field.options+1;b.text=field.options[at]~="" and field.options[at] or "(default)"
                 end,C.black,C.lightBlue)
                 inputs[field.key]=function()return field.options[at]end
+                y=y+1
             else
+                label(modal,2,y,x-2,field.title,C.lightGray)
                 local input=modal:addInput{x=x,y=y,width=w-x,height=1,text=field.value,background=C.black,foreground=C.white,z=2}
                 inputs[field.key]=function()return input.text end
                 inputControls[#inputControls+1]=input
                 if i==1 then input:focus()end
+                y=y+1
             end
+        end
+        if hasPalette then
+            preview=label(modal,2,y,w-2," Sample text ",C.white,C.black);updatePreview()
         end
         for i,input in ipairs(inputControls)do
             local nextInput=inputControls[i+1]
-            input:onEnter(function()if nextInput then nextInput:focus()else submit()end end)
+            input:onEnter(function()if nextInput then nextInput:focus()else queueAction(submit)end end)
         end
         button(modal,2,h-1,9,"Cancel",function()closeModal();if box then box:focus()end end,C.black)
         button(modal,w-13,h-1,12,confirm or "OK",submit,C.blue)
@@ -658,7 +923,7 @@ local function runUI()
                 local s=fileData(p);assert(not s:find("\0",1,true),"Binary file; use Copy instead")
                 doc={path=p,text=s,original=s,cursor=0,viewY=0,viewX=0,disk=diskToken(p)}
                 box=nil;imageMode=showImage and p:lower():match("%.bimg$")~=nil;imageX,imageY=0,0
-                selected=p;switch("editor");status("Opened "..pathText(p))
+                selectPath(p,true);switch("editor");status("Opened "..pathText(p))
             end)
         end
         capture()
@@ -666,8 +931,11 @@ local function runUI()
         if doc and doc.text~=doc.original then showDialog("Unsaved changes","Discard changes to "..name(doc.path).."?",{},doOpen,"Discard")else doOpen()end
     end
     openSelected=function()
-        if fs.exists(selected) and fs.isDir(selected)then expanded[selected]=true;rebuild()
-        elseif fs.exists(selected)then chooseFile(selected,selected:lower():match("%.bimg$")~=nil)end
+        if not fs.exists(selected) or selectedDisk~=diskToken(selected) then
+            refreshDrives();rebuild();status("Item no longer available. Select it again.");return
+        end
+        if fs.isDir(selected)then expanded[selected]=true;lastFileClick=nil;rebuild()
+        else chooseFile(selected,selected:lower():match("%.bimg$")~=nil)end
     end
     save=function()
         capture();if not doc then return end
@@ -690,7 +958,7 @@ local function runUI()
     local function revert()
         if not doc then return end;capture()
         showDialog("Revert","Discard edits and read the file again?",{},function()
-            safe(function()doc.text=fileData(doc.path);doc.original=doc.text;doc.cursor=0;doc.anchor=nil;doc.viewX=0;doc.viewY=0;doc.disk=diskToken(doc.path);box=nil;rebuild();status("Reverted.")end)
+            safe(function()doc.text=fileData(doc.path);doc.original=doc.text;doc.cursor=0;doc.anchor=nil;doc.viewX=0;doc.viewY=0;doc.wrapY=0;doc.disk=diskToken(doc.path);box=nil;rebuild();status("Reverted.")end)
         end,"Revert")
     end
     local function make(isDir)
@@ -701,7 +969,7 @@ local function runUI()
                 assert(not fs.exists(p),"Already exists");assertWritable(base)
                 assert(not (isDir and (base==PAGE_DIR or base==ADDON_DIR or base=="images")),"Content folders must remain flat")
                 if isDir then fs.makeDir(p)else writeFile(p,"")end
-                selected=p;expanded[base]=true;log("OK","Created",p);refreshContent();rebuild()
+                selectPath(p,true);expanded[base]=true;log("OK","Created",p);refreshContent();rebuild()
                 if not isDir then chooseFile(p,false)end
             end)
         end,"Create")
@@ -720,7 +988,7 @@ local function runUI()
             assert(not (fs.isDir(src) and (base==PAGE_DIR or base==ADDON_DIR or base=="images")),"Content folders must remain flat")
             local ok,why=pcall(fs.copy,src,p)
             if not ok then if fs.exists(p)then pcall(fs.delete,p)end;error(why,0)end
-            selected=p;expanded[base]=true;log("OK","Copied to",p);refreshContent();rebuild();status("Copied "..pathText(p))
+            selectPath(p,true);expanded[base]=true;log("OK","Copied to",p);refreshContent();rebuild();status("Copied "..pathText(p))
         end)
     end
     local function rename()
@@ -732,7 +1000,7 @@ local function runUI()
                 assert(not fs.exists(n),"Already exists");assertWritable(p);assertWritable(fs.getDir(p));fs.move(p,n)
                 if doc and within(doc.path,p)then doc.path=n..doc.path:sub(#p+1);doc.disk=diskToken(doc.path)end
                 if expanded[p]then expanded[n]=true;expanded[p]=nil end
-                selected=n;log("OK","Renamed",p,"to",n);refreshContent();rebuild()
+                selectPath(n,true);log("OK","Renamed",p,"to",n);refreshContent();rebuild()
             end)
         end,"Rename")
     end
@@ -742,7 +1010,7 @@ local function runUI()
             safe(function()
                 assertWritable(p);assertWritable(fs.getDir(p));fs.delete(p)
                 if doc and within(doc.path,p)then doc=nil;box=nil;imageMode=false end
-                selected=fs.getDir(p);log("WARN","Deleted",p);refreshContent();rebuild()
+                selectPath(fs.getDir(p),true);log("WARN","Deleted",p);refreshContent();rebuild()
             end)
         end,"Delete")
     end
@@ -795,6 +1063,9 @@ local function runUI()
         end
     end
     local colorNames={"","white","orange","magenta","lightBlue","yellow","lime","pink","gray","lightGray","cyan","purple","blue","brown","green","red","black"}
+    local function colorField(key,title,value)
+        local field=f(key,title,value,colorNames);field.palette=true;return field
+    end
     local alignment={"left","center","right","justify"}
     local function attr(k,v)
         v=tostring(v or "");assert(not v:find('["\r\n]'),"Invalid attribute value")
@@ -812,7 +1083,7 @@ local function runUI()
         local n=tonumber(s);assert(n and n==math.floor(n) and n>=min and n<=max,"Enter integer "..min.."-"..max);return tostring(n)
     end
     local tags={
-        {id="color",group="Text",label="Color",key="c",fields=function()return {f("text","Text color","cyan",colorNames),f("bg","Background","",colorNames)}end,make=function(v,s)return wrap("color",attrs(attr("text",v.text),attr("bg",v.bg)),s~=""and s or "Text")end},
+        {id="color",group="Text",label="Color",key="c",fields=function()return {colorField("text","Text color","cyan"),colorField("bg","Background","")}end,make=function(v,s)return wrap("color",attrs(attr("text",v.text),attr("bg",v.bg)),s~=""and s or "Text")end},
         {id="nowrap",group="Text",label="No wrap",key="n",make=function(v,s)return wrap("nowrap","",s~=""and s or "Preformatted text")end},
         {id="comment",group="Text",label="Comment",key="m",make=function(v,s)s=s~=""and s or "Comment";return "<!"..s..">",2,2+#s end},
         {id="p",group="Layout",label="Paragraph",key="p",fields=function()return {f("width","Width",40),f("indent","Indent",0),f("align","Align","left",alignment)}end,make=function(v,s)return wrap("p",attrs("width="..int(v.width,1,512),"indent="..int(v.indent,0,511),attr("align",v.align)),s~=""and s or "Paragraph text")end},
@@ -850,7 +1121,7 @@ local function runUI()
             end)
         end
         local fields=tag.fields and tag.fields(text)or {}
-        if #fields>0 then showDialog("Insert <"..tag.id..">","Set attributes (click options to cycle)",fields,apply,"Insert")else apply({})end
+        if #fields>0 then showDialog("Insert <"..tag.id..">",tag.id=="color"and "Click a colour square to select it."or "Set attributes (click options to cycle)",fields,apply,"Insert")else apply({})end
     end
     openTag=function(group,x,y)
         capture();closeMenu();closeModal()
@@ -862,49 +1133,100 @@ local function runUI()
             local t=tag;button(menu,1,i+1,w,string.format("%-18s LAlt+%s",t.label,t.key:upper()),function()insertTag(t)end,C.gray)
         end
     end
+    -- A list has a visible-row snapshot written by its own draw function.
+    -- Press/release must refer to the SAME item in that snapshot. Scrolling,
+    -- storage refreshes or a frame replacement invalidate an in-flight click.
+    local function fileList(p,x,y,w,h,rows,getOffset,setOffset,paint,activate,onDraw)
+        if h<1 then return end
+        local maxOffset=math.max(0,#rows-h)
+        local bar=maxOffset>0
+        local shown,pressed={},nil
+        local cv=canvas(p,x,y,w,h,function(_,buf)
+            local off=clamp(getOffset(),0,maxOffset);setOffset(off)
+            shown={}
+            local width=w-(bar and 1 or 0)
+            for i=1,h do
+                local r=rows[i+off];if not r then break end
+                shown[i]=r;paint(buf,r,i,width)
+            end
+            if bar then
+                local thumb=math.max(1,math.floor(h*h/#rows));local top=1+math.floor((h-thumb)*off/maxOffset)
+                buf:fill(w,1,1,h," ",C.white,C.gray);buf:fill(w,top,1,thumb," ",C.white,C.cyan)
+            end
+            if onDraw then onDraw(shown[1])end
+        end)
+        cv:onScroll(function(_,direction)
+            pressed=nil;lastFileClick=nil
+            setOffset(clamp(getOffset()+direction*3,0,maxOffset));cv:markDirty()
+        end)
+        cv:onClick(function(_,mouse,cx,cy)
+            pressed=nil
+            if mouse~=1 or cy<1 or cy>h or cx<1 or cx>w then return end
+            if bar and cx==w then pressed={bar=true,y=cy};return end
+            local r=shown[cy];if r and not r.empty then pressed={row=r,y=cy,x=cx}end
+        end)
+        cv:on("clickUp",function(_,mouse,cx,cy)
+            local hit=pressed;pressed=nil
+            if mouse~=1 or not hit or cy~=hit.y or cx<1 or cx>w then return end
+            if hit.bar then
+                if cx==w then lastFileClick=nil;setOffset(math.floor((cy-1)/math.max(1,h-1)*maxOffset));cv:markDirty()end
+                return
+            end
+            if (bar and cx==w) or shown[cy]~=hit.row then return end
+            local r=hit.row;queueAction(function()activate(r,cx,cy)end)
+        end)
+    end
+    local function activateFileRow(r,pane,cx,cy)
+        if not fs.exists(r.path) or r.disk~=diskToken(r.path) or r.dir~=fs.isDir(r.path) then
+            refreshDrives();rebuild();status("Item changed. Select it again.");return
+        end
+        local path=r.path
+        if r.dir then
+            lastFileClick=nil;selectPath(path,pane~="tree")
+            -- Click the expansion marker to toggle. Clicking a folder name
+            -- just selects and expands; repeated selection does not collapse it.
+            if pane=="tree" and cx<=r.depth*2+2 then expanded[path]=not expanded[path]
+            else expanded[path]=true end
+            rebuild();status("Selected "..pathText(path));return
+        end
+        local now=os.clock();local previous=lastFileClick
+        local double=previous and previous.path==path and previous.pane==pane and previous.x==cx and previous.y==cy and previous.disk==r.disk and now-previous.time<=.35 and selected==path
+        selectPath(path,pane~="tree")
+        if double then lastFileClick=nil;openSelected();return end
+        lastFileClick={path=path,pane=pane,x=cx,y=cy,disk=r.disk,time=now}
+        rebuild();status("Selected "..pathText(path))
+    end
     local function makeTree(p,x,y,w,h)
-        local rows={}
+        local rows,seen={},{}
         local function add(path,depth)
-            local dir=fs.isDir(path);rows[#rows+1]={path=path,depth=depth,dir=dir}
+            if seen[path] or not fs.exists(path) then return end
+            seen[path]=true
+            local dir=fs.isDir(path);rows[#rows+1]={path=path,depth=depth,dir=dir,disk=diskToken(path),key=path}
             if dir and expanded[path] then for _,child in ipairs(childPaths(path))do add(child,depth+1)end end
         end
         add("",0)
         local paths={};for path in pairs(mounts)do paths[#paths+1]=path end;table.sort(paths)
         for _,path in ipairs(paths)do add(path,0)end
-        for _,side in ipairs(driveNames)do
-            local found=false;for _,m in pairs(mounts)do if m.side==side then found=true end end
-            if not found then rows[#rows+1]={empty=true,side=side,depth=0}end
+        for _,side in ipairs(driveNames)do rows[#rows+1]={empty=true,side=side,depth=0,key="[empty]"..side}end
+        if treeAnchor then for i,r in ipairs(rows)do if r.key==treeAnchor then filesScroll=i-1;break end end end
+        if focusTreePath then
+            for i,r in ipairs(rows)do if r.path==focusTreePath then
+                if i<=filesScroll then filesScroll=i-1 elseif i>filesScroll+h then filesScroll=i-h end;break
+            end end
+            focusTreePath=nil
         end
         filesScroll=clamp(filesScroll,0,math.max(0,#rows-h))
-        local function draw(_,buf)
-            for i=1,h do
-                local r=rows[i+filesScroll];if not r then break end
-                local bg=r.path==selected and C.blue or C.black
-                buf:fill(1,i,w,1," ",C.white,bg)
-                if r.empty then buf:blit(1,i,clip("  [FD] "..r.side.." (empty)",w-1),C.lightGray,bg)
-                else
-                    local m=mounts[r.path];local n=m and ("Floppy: "..(m.label or m.path))or name(r.path)
-                    local prefix=string.rep(" ",r.depth*2)..(r.dir and (expanded[r.path] and "v "or "> ")or (r.path:lower():match("%.bimg$")and "# "or "- "))
-                    local fg=m and C.cyan or r.path==""and C.lightBlue or r.dir and C.yellow or C.white
-                    buf:blit(1,i,clip(prefix..n..(r.dir and r.path~=""and not m and "/"or ""),w-1),fg,bg)
-                end
+        fileList(p,x,y,w,h,rows,function()return filesScroll end,function(v)filesScroll=v end,function(buf,r,i,width)
+            local bg=r.path==selected and C.blue or C.black
+            buf:fill(1,i,width,1," ",C.white,bg)
+            if r.empty then buf:blit(1,i,clip("  [FD] "..r.side.." (empty)",width),C.lightGray,bg)
+            else
+                local m=mounts[r.path];local n=m and ("Floppy: "..(m.label or m.path))or name(r.path)
+                local prefix=string.rep(" ",r.depth*2)..(r.dir and (expanded[r.path] and "v "or "> ")or (r.path:lower():match("%.bimg$")and "# "or "- "))
+                local fg=m and C.cyan or r.path==""and C.lightBlue or r.dir and C.yellow or C.white
+                buf:blit(1,i,clip(prefix..n..(r.dir and r.path~=""and not m and "/"or ""),width),fg,bg)
             end
-            if #rows>h then
-                local thumb=math.max(1,math.floor(h*h/#rows));local top=1+math.floor((h-thumb)*filesScroll/(#rows-h))
-                buf:fill(w,1,1,h," ",C.white,C.gray);buf:fill(w,top,1,thumb," ",C.white,C.cyan)
-            end
-        end
-        local cv=canvas(p,x,y,w,h,draw)
-        cv:onScroll(function(_,direction)filesScroll=clamp(filesScroll+direction*3,0,math.max(0,#rows-h));cv:markDirty()end)
-        cv:onClick(function(_,mouse,cx,cy)
-            if mouse~=1 then return end
-            if cx==w and #rows>h then filesScroll=math.floor((cy-1)/math.max(1,h-1)*(#rows-h));cv:markDirty();return end
-            local r=rows[cy+filesScroll];if not r or r.empty then return end
-            if r.path==selected then
-                if r.dir then expanded[r.path]=not expanded[r.path]else openSelected();return end
-            elseif r.dir then expanded[r.path]=true end
-            selected=r.path;imageX,imageY=0,0;rebuild();status("Selected "..pathText(selected))
-        end)
+        end,function(r,cx,cy)activateFileRow(r,"tree",cx,cy)end,function(first)treeAnchor=first and first.key or nil end)
     end
     local function detail(p,x,y,w,h)
         local dir=fs.isDir(selected)
@@ -918,12 +1240,12 @@ local function runUI()
                 local a=clip(n,math.max(1,rw-#size-2));return a..string.rep(" ",math.max(1,rw-#a-#size))..size
             end
             label(p,x+1,y+3,rw,fileRow("Name","Size"),C.lightGray,C.gray)
-            for i=1,math.min(#list,h-4)do
-                local path=list[i];local dir=fs.isDir(path)
-                local t=(dir and "[DIR] "or "      ")..name(path)
-                local size=dir and "Folder"or tostring(fs.getSize(path)).." B"
-                button(p,x+1,y+3+i,rw,fileRow(t,size),function()selected=path;if fs.isDir(path)then expanded[path]=true end;imageX,imageY=0,0;rebuild()end,C.black)
-            end
+            local rows={};for _,path in ipairs(list)do local dir=fs.isDir(path);rows[#rows+1]={path=path,dir=dir,disk=diskToken(path),size=dir and "Folder" or tostring(fs.getSize(path)).." B"}end
+            fileList(p,x+1,y+4,rw,h-4,rows,function()return detailScroll end,function(v)detailScroll=v end,function(buf,r,i,width)
+                local t=(r.dir and "[DIR] " or "      ")..name(r.path)
+                local n=clip(t,math.max(1,width-#r.size-2))
+                buf:blit(1,i,n..string.rep(" ",math.max(1,width-#n-#r.size))..r.size,C.white,C.black)
+            end,function(r,cx,cy)activateFileRow(r,"details",cx,cy)end)
         elseif selected:lower():match("%.bimg$")then
             local ok,raw=pcall(fileData,selected,65536)
             if ok then imagePanel(p,x+1,y+2,w-2,h-2,raw,false)else label(p,x+1,y+2,w-2,tostring(raw),C.yellow)end
@@ -978,6 +1300,10 @@ local function runUI()
     local function console()
         showDialog("Console","Run a ComputerCraft shell command",{f("cmd","Command","")},function(v)if v.cmd~=""then consoleCommand=v.cmd end end,"Run")
     end
+    local function toggleSoftWrap()
+        if not box then return end
+        softWrap=not softWrap;rebuild();status("Editor word wrap: "..(softWrap and "ON"or "OFF"))
+    end
     rebuild=function()
         capture();cleanDialog()
         if screen then screen:destroy()end
@@ -1027,6 +1353,7 @@ local function runUI()
                 label(body,1,2,W,"",C.white,C.gray)
                 button(body,1,2,9,"Source",function()imageMode=false;rebuild()end,not imageMode and C.lightBlue or C.gray,not imageMode and C.black or C.white)
                 if doc.path:lower():match("%.bimg$")then button(body,10,2,10,"Preview",function()imageMode=true;imageX,imageY=0,0;rebuild()end,imageMode and C.lightBlue or C.gray,imageMode and C.black or C.white)end
+                if not imageMode then button(body,20,2,10,softWrap and "Wrap: ON"or "Wrap: OFF",toggleSoftWrap,softWrap and C.lightBlue or C.gray,softWrap and C.black or C.white)end
                 button(body,W-21,2,8,"Revert",revert);button(body,W-13,2,14,"Save + Reload",save,C.green,C.black)
                 local top=3
                 if isMTML()and not imageMode then
@@ -1044,16 +1371,27 @@ local function runUI()
                 else
                     local bh=bodyH-top
                     box=body:addTextBox{x=5,y=top,width=W-4,height=bh,text=doc.text,background=C.black,foreground=C.white,scrollbar="auto",scrollbarColor=C.gray,scrollbarThumbColor=C.cyan}
+                    if softWrap then installSoftWrap(box)end
                     box:onChange(function(_,s)changed(s)end)
                     positionBox();box:focus()
                     numberCanvas=canvas(body,1,top,4,bh,function(_,buf)
-                        local lines=rawget(box,"_lines")or split(box.text);local off=rawget(box,"_viewY")or 0
-                        for r=1,math.min(bh,#lines-off)do buf:blit(1,r,string.format("%3d ",r+off):sub(-4),C.lightGray,C.black)end
+                        local soft=rawget(box,"_softWrap")
+                        if soft then
+                            local rows,off=soft.rows(),soft.offset()
+                            for r=1,math.min(bh,#rows-off)do
+                                local v=rows[r+off]
+                                local mark=v.first==1 and string.format("%3d ",v.line):sub(-4)or "  "..string.char(16).." "
+                                buf:blit(1,r,mark,C.lightGray,C.black)
+                            end
+                        else
+                            local lines=rawget(box,"_lines")or split(box.text);local off=rawget(box,"_viewY")or 0
+                            for r=1,math.min(bh,#lines-off)do buf:blit(1,r,string.format("%3d ",r+off):sub(-4),C.lightGray,C.black)end
+                        end
                     end);numberCanvas.disabled=true
                     -- Keep the line numbers and text visually separate without widening the gutter.
                     rule(body,4,top,1,bh,true,false)
                 end
-                label(body,1,bodyH,W," "..(isMTML()and "MTML"or doc.path:lower():match("%.bimg$")and "BIMG"or "Text").." | Ctrl+S save",C.lightGray,C.gray)
+                label(body,1,bodyH,W," "..(isMTML()and "MTML"or doc.path:lower():match("%.bimg$")and "BIMG"or "Text").." | Ctrl+S save"..(not imageMode and W>=65 and " | LAlt+Z wrap"or ""),C.lightGray,C.gray)
                 cursorLabel=label(body,W-19,bodyH,20,"",C.lightGray,C.gray);updateCursor()
             else label(body,2,3,W-2,"Select a file in Files and choose Open.",C.lightGray)end
         end
@@ -1064,7 +1402,7 @@ local function runUI()
         end
         label(screen,1,H,W,"",C.white,C.blue);statusLabel=label(screen,1,H,W,"",C.white,C.blue);countLabel=label(screen,W-18,H,19,"",C.white,C.blue);drawStatus()
     end
-    switch=function(v)capture();view=v;logScroll=0;rebuild()end
+    switch=function(v)capture();view=v;logScroll=0;lastFileClick=nil;rebuild()end
     refreshDrives();rebuild();native.setCursorBlink(false)
     -- Use the native terminal explicitly for Basalt. Any text printed by an
     -- addon goes into a hidden terminal and the log instead of overwriting UI.
@@ -1099,6 +1437,7 @@ local function runUI()
             elseif altGr then skip=true
             elseif not modal and k==keys.f5 then refreshContent();skip=true
             elseif not modal and ctrl and k==keys.s and view=="editor"then save();skip=true
+            elseif not modal and not menu and alt and k==keys.z and view=="editor"and box then toggleSoftWrap();skip=true
             elseif not modal and alt and view=="editor"and box and isMTML()then
                 for _,tag in ipairs(tags)do if k==keys[tag.key]then insertTag(tag);skip=true;break end end
             elseif not modal and not menu and box and main:getFocused()==box and k==keys.tab then replaceSelection("  ");skip=true
@@ -1114,6 +1453,10 @@ local function runUI()
             if x<m.x or y<m.y or x>=m.x+m.width or y>=m.y+m.height then if menu then closeMenu()end;skip=true end
         end
         if not skip then basalt.update(table.unpack(event))end
+        -- Execute queued actions after dispatch, when Basalt no longer holds
+        -- references into the view being destroyed. Each click runs once.
+        local actions=pendingActions;pendingActions={}
+        for _,action in ipairs(actions)do safe(action)end
         if box then updateCursor()end
         if consoleCommand then
             local cmd=consoleCommand;consoleCommand=nil;log("INFO","Console:",cmd)
